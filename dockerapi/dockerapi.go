@@ -220,6 +220,21 @@ func createSpec(spec containerSpec, image string) map[string]any {
 	if len(binds) > 0 {
 		host["Binds"] = binds
 	}
+	// A container in another's network namespace (compose's
+	// `network_mode: service:x`) reports that container's hostname, and its
+	// image's exposed ports, as its own. Sent back, the daemon refuses the
+	// create ("conflicting options: hostname and the network mode") after the
+	// old container is gone: mousehole behind gluetun, 2026-12-04. None of
+	// these can be set in that mode, so none of them were chosen; the daemon
+	// derives them again from the namespace's owner and the image.
+	if mode, _ := host["NetworkMode"].(string); strings.HasPrefix(mode, "container:") {
+		for _, k := range []string{"Hostname", "Domainname", "ExposedPorts", "MacAddress"} {
+			delete(cfg, k)
+		}
+		for _, k := range []string{"Dns", "DnsOptions", "DnsSearch", "ExtraHosts", "Links", "PortBindings", "PublishAllPorts"} {
+			delete(host, k)
+		}
+	}
 	cfg["HostConfig"] = host
 
 	// Endpoints carry each network's aliases, without which compose's

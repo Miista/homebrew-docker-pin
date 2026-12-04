@@ -138,6 +138,51 @@ func TestRegistryAuthIsAnonymousWithoutBothHalves(t *testing.T) {
 // bind added for the same path as well was a duplicate mount point, which the
 // daemon refused after the old container was gone. Trimmed from a real
 // container: compose v2, an image with VOLUME ["/data"].
+// A container sharing another's network reports the owner's hostname and its
+// image's exposed ports; sent back, the daemon refused the create with
+// "conflicting options: hostname and the network mode" after the old
+// container was gone. Trimmed from mousehole behind gluetun.
+func TestCreateSpec_DropsWhatAContainerNetworkModeForbids(t *testing.T) {
+	var spec containerSpec
+	if err := json.Unmarshal([]byte(`{
+		"Config": {"Image": "m:old", "Hostname": "b596d298b8a9", "Domainname": "", "ExposedPorts": {"5010/tcp": {}}, "Env": ["A=1"]},
+		"HostConfig": {"NetworkMode": "container:b596d298b8a93c6f5338865efa351828569139fe70c290c38f5eee5a8ca126e3", "Dns": [], "ExtraHosts": [], "PortBindings": {}, "PublishAllPorts": false, "RestartPolicy": {"Name": "unless-stopped"}}
+	}`), &spec); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := createSpec(spec, "m:new")
+	host := cfg["HostConfig"].(map[string]any)
+
+	for _, k := range []string{"Hostname", "Domainname", "ExposedPorts"} {
+		if _, ok := cfg[k]; ok {
+			t.Errorf("Config.%s sent with a container network mode", k)
+		}
+	}
+	for _, k := range []string{"Dns", "ExtraHosts", "PortBindings", "PublishAllPorts"} {
+		if _, ok := host[k]; ok {
+			t.Errorf("HostConfig.%s sent with a container network mode", k)
+		}
+	}
+	if cfg["Env"] == nil || host["RestartPolicy"] == nil || host["NetworkMode"] == nil {
+		t.Error("dropped more than the network mode forbids")
+	}
+}
+
+// An ordinary container keeps its hostname: compose sets `hostname:` there.
+func TestCreateSpec_KeepsHostnameOnItsOwnNetwork(t *testing.T) {
+	var spec containerSpec
+	if err := json.Unmarshal([]byte(`{
+		"Config": {"Image": "m:old", "Hostname": "chosen"},
+		"HostConfig": {"NetworkMode": "media_default"}
+	}`), &spec); err != nil {
+		t.Fatal(err)
+	}
+	if got := createSpec(spec, "m:new")["Hostname"]; got != "chosen" {
+		t.Errorf("Hostname = %v, want chosen", got)
+	}
+}
+
 func TestCreateSpec_DoesNotBindWhatComposeAlreadyMounts(t *testing.T) {
 	var spec containerSpec
 	if err := json.Unmarshal([]byte(`{
