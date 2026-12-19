@@ -42,6 +42,9 @@ type guardWorld struct {
 	removedImages []string
 
 	measureErr, archiveErr, restoreErr, dumpErr, removeImageErr error
+	// loadFailures is how many restore commands fail before one succeeds;
+	// negative is all of them.
+	loadFailures int
 	// duringVerify runs at the first poll of the replacement, when the
 	// snapshot is complete and the update not yet decided.
 	duringVerify func()
@@ -117,7 +120,12 @@ func (w *guardWorld) docker() Docker {
 			n := w.polls[id]
 			w.polls[id]++
 			if w.imageOf[id] != newRaw {
+				// The previous version, on what the failed one left: not
+				// healthy until its own data is back.
 				st := healthy()
+				if w.c.Labels[labelSnapshotCmd] != "" && w.restored == "" {
+					st.Health = "unhealthy"
+				}
 				st.ImageID = oldImageID
 				return st, nil
 			}
@@ -140,6 +148,10 @@ func (w *guardWorld) docker() Docker {
 			}
 			w.calls = append(w.calls, "load in "+id)
 			b, _ := io.ReadAll(stdin)
+			if w.loadFailures != 0 {
+				w.loadFailures--
+				return errors.New("exited 2: could not connect to server")
+			}
 			w.restored = string(b)
 			return nil
 		},
@@ -377,29 +389,49 @@ func TestV5AnUnhealthyReplacementIsRolledBack(t *testing.T) {
 	}
 }
 
-// With a healthcheck and no snapshot label the image alone goes back: the
-// operator's statement that the service keeps nothing worth restoring.
-func TestV5AHealthcheckAloneRollsBackTheImageOnly(t *testing.T) {
+// A healthcheck alone opts into nothing. Most come with the image, and
+// dozens of services have one: they are applied exactly as before -- the
+// one-call recreate, completed at once, never polled, and never rolled back
+// however unhealthy the replacement later is.
+func TestV5AHealthcheckWithoutASnapshotLabelIsNotVerified(t *testing.T) {
 	w := newGuardWorld(t, nil)
 	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
-	status, reason, _ := w.run()
-	if status != update.RolledBack {
-		t.Fatalf("status = %s %q", status, reason)
+	began := w.now
+	status, reason, lines := w.run()
+	if status != update.Completed || reason != "" {
+		t.Fatalf("status = %s %q, want completed as before\n%v", status, reason, lines)
 	}
-	for _, c := range w.calls {
-		if strings.HasPrefix(c, "measure") || strings.HasPrefix(c, "archive") || strings.HasPrefix(c, "restore") {
-			t.Errorf("snapshotted with nothing asked: %v", w.calls)
+	if len(w.recreated) != 1 || w.created != 0 || len(w.polls) != 0 || w.now != began {
+		t.Errorf("recreated %v, created %d, polled %v, waited %v: want the plain recreate and no verification",
+			w.recreated, w.created, w.polls, w.now.Sub(began))
+	}
+	if len(w.committed) != 1 {
+		t.Errorf("committed %v, want the commit right after the recreate", w.committed)
+	}
+	if containsLine(lines, "verifying") || containsLine(lines, "rolling back") {
+		t.Errorf("verified anyway:\n%v", lines)
+	}
+}
+
+// A restore command or a verify window with no snapshot to go with it would
+// do nothing, so it is refused rather than ignored.
+func TestV5AVerifyLabelWithoutASnapshotIsRefused(t *testing.T) {
+	for _, k := range []string{labelRestoreCmd, labelVerifyWindow} {
+		w := newGuardWorld(t, map[string]string{k: "5m"})
+		status, reason, _ := w.run()
+		if status != update.Failed || !strings.Contains(reason, k) || !strings.Contains(reason, labelSnapshotFiles) {
+			t.Errorf("%s: status = %s %q, want refused by name", k, status, reason)
 		}
-	}
-	if !w.called("create " + w.c.Image) {
-		t.Errorf("the old image was not brought back: %v", w.calls)
+		if len(w.pulled) != 0 {
+			t.Errorf("%s: pulled %v before refusing", k, w.pulled)
+		}
 	}
 }
 
 // A restart fails it whatever caused it: healthy before and after is not a
 // container that ran the whole time.
 func TestV5ARestartInsideTheWindowFailsIt(t *testing.T) {
-	w := newGuardWorld(t, nil)
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
 	restarted := healthy()
 	restarted.RestartCount, restarted.StartedAt = 1, "t1"
 	w.newStates = []dockerapi.State{healthy(), healthy(), restarted}
@@ -412,7 +444,7 @@ func TestV5ARestartInsideTheWindowFailsIt(t *testing.T) {
 // Never healthy within what its own healthcheck needs to report, plus a
 // minute: rolled back.
 func TestV5AReplacementThatNeverBecomesHealthyIsRolledBack(t *testing.T) {
-	w := newGuardWorld(t, nil)
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
 	w.newStates = []dockerapi.State{{Running: true, Health: "starting", StartedAt: "t0"}}
 	status, reason, _ := w.run()
 	if status != update.RolledBack || !strings.Contains(reason, "not healthy within 1m30s") {
@@ -434,6 +466,54 @@ func TestV5ARollbackRestoresTheCommandSnapshotThroughStdin(t *testing.T) {
 	}
 	if w.restored != w.dump {
 		t.Errorf("restored %q, want the dump %q", w.restored, w.dump)
+	}
+}
+
+// The previous version starts on what the failed one left and is not healthy
+// on it, so the restore cannot wait for healthy: it runs as soon as the
+// container does, is tried again while its server is still starting, and
+// only then is the container asked to be healthy.
+func TestV5ARestoreCommandRunsBeforeHealthyAndIsRetried(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotCmd: "pg_dump app", labelRestoreCmd: "pg_restore -d app"})
+	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
+	w.loadFailures = 2
+	status, reason, lines := w.run()
+	if status != update.RolledBack {
+		t.Fatalf("status = %s %q\n%v", status, reason, lines)
+	}
+	loads := 0
+	for _, c := range w.calls {
+		if c == "load in c2" {
+			loads++
+		}
+	}
+	if loads != 3 || w.restored != w.dump {
+		t.Errorf("loaded %d times, restored %q: want two failures, then the dump", loads, w.restored)
+	}
+	if w.polls["c2"] == 0 {
+		t.Error("the previous version was never asked to be healthy after the restore")
+	}
+	if !containsLine(lines, "trying again for up to 1m30s") {
+		t.Errorf("the retry was not said:\n%v", lines)
+	}
+}
+
+// A restore that never succeeds within the healthcheck's reach and a minute
+// is a rollback that failed: nothing cleaned up, the snapshot kept and named.
+func TestV5ARestoreCommandThatKeepsFailingFailsTheRollback(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotCmd: "pg_dump app", labelRestoreCmd: "pg_restore -d app"})
+	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
+	w.loadFailures = -1
+	status, reason, _ := w.run()
+	if status != update.Failed || !strings.Contains(reason, "still failing after 1m30s") {
+		t.Fatalf("status = %s %q, want failed after the bounded retries", status, reason)
+	}
+	left := w.snapshotsLeft()
+	if len(left) != 1 || !strings.Contains(reason, filepath.Base(left[0])) {
+		t.Errorf("snapshots %v, reason %q: want the snapshot kept and named", left, reason)
+	}
+	if len(w.removedImages) != 0 || len(w.committed) != 0 {
+		t.Errorf("removed %v, committed %v: a failed rollback cleans up nothing", w.removedImages, w.committed)
 	}
 }
 
@@ -548,9 +628,9 @@ func TestV5ASnapshotLabelWithoutAHealthcheckIsRefused(t *testing.T) {
 }
 
 func TestV5AVerifyWindowThatIsNotADurationIsRefused(t *testing.T) {
-	w := newGuardWorld(t, map[string]string{labelVerifyWindow: "5 minutes"})
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data", labelVerifyWindow: "5 minutes"})
 	status, reason, _ := w.run()
-	if status != update.Failed || !strings.Contains(reason, labelVerifyWindow) {
+	if status != update.Failed || !strings.Contains(reason, "not a Go duration") {
 		t.Errorf("status = %s %q, want refused by name", status, reason)
 	}
 }

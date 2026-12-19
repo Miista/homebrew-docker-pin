@@ -22,7 +22,8 @@ import (
 // replacement was created and started, and its own healthcheck then says it
 // does not work. duva holds the old container's configuration and its image,
 // so going back is a known step, not a guess. Only for a service that opts in
-// by having a healthcheck; one without is applied exactly as before.
+// with a snapshot label (and has a healthcheck to be judged by); every other
+// service, a healthcheck or not, is applied exactly as before.
 
 // The labels a service opts into snapshots and a verify window with.
 const (
@@ -119,27 +120,35 @@ func (p *plan) snapshots() bool { return len(p.files) > 0 || p.snapshotCmd != ""
 // with no error is a service that asked for nothing: it is applied as it
 // always was.
 //
+// A service is verified if and only if it asks for a snapshot
+// (duva.snapshot.files or duva.snapshot.cmd). A healthcheck alone opts into
+// nothing: most come with the image, nobody chose them as a verdict on an
+// update, and dozens of services on these hosts have one.
+//
 // A label that would do nothing, or something other than what was written,
 // is refused by name rather than ignored: a snapshot command nothing can
-// restore from, a path that is under none of the container's mounts (a typo
-// would snapshot nothing and restore nothing, silently), and a snapshot
-// asked for on a service with no healthcheck, which is never verified and so
-// never restored.
+// restore from, a restore command or verify window with no snapshot, a path
+// that is under none of the container's mounts (a typo would snapshot
+// nothing and restore nothing, silently), and a snapshot asked for on a
+// service with no healthcheck, which could never be verified and so never
+// restored.
 func planFor(c dockerapi.Container) (*plan, error) {
 	l := c.Labels
-	var asked []string
-	for _, k := range []string{labelSnapshotFiles, labelSnapshotCmd, labelRestoreCmd, labelVerifyWindow} {
-		if strings.TrimSpace(l[k]) != "" {
-			asked = append(asked, k)
-		}
-	}
-	if c.Health == nil {
-		if len(asked) > 0 {
-			return nil, fmt.Errorf("%s is set on %s, but it has no healthcheck: an update is verified by the "+
-				"container's own healthcheck, so without one nothing would ever be checked or restored; "+
-				"add a healthcheck or remove the label", strings.Join(asked, ", "), c.Name)
+	set := func(k string) bool { return strings.TrimSpace(l[k]) != "" }
+	if !set(labelSnapshotFiles) && !set(labelSnapshotCmd) {
+		for _, k := range []string{labelRestoreCmd, labelVerifyWindow} {
+			if set(k) {
+				return nil, fmt.Errorf("%s is set on %s without %s or %s: an update is verified, and so "+
+					"restored, only for a service that is snapshotted; add one or remove %s",
+					k, c.Name, labelSnapshotFiles, labelSnapshotCmd, k)
+			}
 		}
 		return nil, nil
+	}
+	if c.Health == nil {
+		return nil, fmt.Errorf("%s asks for a snapshot, but it has no healthcheck: an update is verified by the "+
+			"container's own healthcheck, so without one nothing would ever be checked or restored; "+
+			"add a healthcheck or remove the snapshot label", c.Name)
 	}
 
 	p := &plan{
@@ -395,10 +404,10 @@ func putBack(step func(string, ...any), v *Verify, file string, req update.Reque
 //
 // A window of zero is "until it is first healthy".
 func watch(step func(string, ...any), v *Verify, id string, h dockerapi.Healthcheck, window time.Duration) (string, bool) {
-	reach := h.StartPeriod + h.Interval*time.Duration(h.Retries) + reachGrace
+	within := reach(h)
 	began := v.now()
 	if window > 0 {
-		step("verifying: waiting up to %s for it to be healthy, then %s of staying healthy", short(reach), short(window))
+		step("verifying: waiting up to %s for it to be healthy, then %s of staying healthy", short(within), short(window))
 	}
 	var first *dockerapi.State
 	var since time.Time
@@ -437,8 +446,8 @@ func watch(step func(string, ...any), v *Verify, id string, h dockerapi.Healthch
 			}
 		default:
 			since = time.Time{}
-			if v.now().Sub(began) > reach {
-				return withOutput(fmt.Sprintf("it was not healthy within %s", short(reach)), st), false
+			if v.now().Sub(began) > within {
+				return withOutput(fmt.Sprintf("it was not healthy within %s", short(within)), st), false
 			}
 		}
 		v.sleep()
@@ -513,14 +522,17 @@ func rollback(step func(string, ...any), d Docker, file string, req update.Reque
 		return fail("starting the previous version", err)
 	}
 	if snap != nil && p.snapshotCmd != "" {
-		// Once it runs, and runs properly: a restore into a database that is
-		// still starting fails for reasons that are not the snapshot's.
-		if why, ok := watch(step, v, oldID, p.health, 0); !ok {
-			return fail("waiting for the previous version to be healthy", errors.New(why))
-		}
+		// As soon as it runs, not once it is healthy: it started on what the
+		// failed version left, possibly migrated, and may never be healthy
+		// until it has its own data back. Its server may still be starting,
+		// so a failure is tried again, for as long as its healthcheck would
+		// give it to come up. Healthy is asked only after.
 		step("restoring with %s", labelRestoreCmd)
-		if err := snap.load(v, oldID, p.restoreCmd); err != nil {
+		if err := retryLoad(step, v, snap, oldID, p); err != nil {
 			return fail("restoring with "+labelRestoreCmd, err)
+		}
+		if why, ok := watch(step, v, oldID, p.health, 0); !ok {
+			return fail("waiting for the previous version to be healthy after the restore", errors.New(why))
 		}
 	}
 	if err := compose.PinImage(file, req.Service, out.OldRaw); err != nil {
@@ -531,6 +543,33 @@ func rollback(step func(string, ...any), d Docker, file string, req update.Reque
 	// so nothing pulls it again.
 	cleanup(step, d, snap, newImage, c.ImageID)
 	return update.RolledBack, why
+}
+
+// reach is how long a container's healthcheck needs to first report, and a
+// minute more: start_period + interval × retries is when the daemon would
+// call it unhealthy.
+func reach(h dockerapi.Healthcheck) time.Duration {
+	return h.StartPeriod + h.Interval*time.Duration(h.Retries) + reachGrace
+}
+
+// retryLoad runs the restore command until it succeeds, or until reach has
+// passed since the first attempt, and then says what it last said.
+func retryLoad(step func(string, ...any), v *Verify, snap *snapshot, id string, p *plan) error {
+	limit := reach(p.health)
+	deadline := v.now().Add(limit)
+	for tried := 0; ; tried++ {
+		err := snap.load(v, id, p.restoreCmd)
+		if err == nil {
+			return nil
+		}
+		if !v.now().Before(deadline) {
+			return fmt.Errorf("still failing after %s (%d attempts): %w", short(limit), tried+1, err)
+		}
+		if tried == 0 {
+			step("%s did not succeed yet (%v); trying again for up to %s", labelRestoreCmd, err, short(limit))
+		}
+		v.sleep()
+	}
 }
 
 // short writes a duration the way a person would: 5m, 90s, 1m30s.
