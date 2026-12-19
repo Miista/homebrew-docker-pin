@@ -118,6 +118,10 @@ func New(log zerolog.Logger, blocked func(image, digest string) (string, bool)) 
 	if !push {
 		log.Info().Msg(settings.EnvVar(settings.GitPush) + " is off: commits stay local")
 	}
+	// A snapshot interrupted by a restart is never one to restore from.
+	for _, p := range removePartials(snapshotsDir) {
+		log.Warn().Msgf("removed %s, a snapshot an earlier run did not finish", p)
+	}
 	return &Server{
 		Version:    Version,
 		Log:        log,
@@ -126,11 +130,24 @@ func New(log zerolog.Logger, blocked func(image, digest string) (string, bool)) 
 		IsSelf:     isSelf,
 		HandOff:    handOff,
 		Apply: func(req update.Request, step func(string, ...any)) (update.Status, string) {
-			d := realDocker
-			d.Blocked = blocked
-			return transaction(req, step, d, realGit, push, tmpl)
+			return transaction(req, step, serviceDocker(blocked), realGit, push, tmpl)
 		},
 	}, nil
+}
+
+// serviceDocker is the docker access for updating a service: realDocker, plus
+// the blocklist, verification, snapshots and cleanup. Never duva's own
+// container: that goes to the self-update helper, which applies with
+// realDocker alone, so duva is never verified, snapshotted or cleaned up
+// after by itself.
+func serviceDocker(blocked func(image, digest string) (string, bool)) Docker {
+	d := realDocker
+	d.Blocked = blocked
+	d.Replace = dockerapi.RecreateImages
+	d.RemoveImage = dockerapi.RemoveImage
+	v := realVerify
+	d.Verify = &v
+	return d
 }
 
 // SelfUpdate is the helper's whole life, started as `duva self-update`: see

@@ -106,6 +106,17 @@ const (
 	// nothing was touched, and the same release will be refused every time
 	// until it is unblocked. The reason is the block's.
 	Blocked Status = "blocked"
+	// RolledBack: it did the work, the result failed its verification, and
+	// it was undone -- the previous version is running again and nothing is
+	// recorded. The reason says why it failed. The release is bad on this
+	// host as far as the updater can tell: the caller blocks it, settles the
+	// entry and tells a person.
+	RolledBack Status = "rolled_back"
+	// Held: it did nothing, because a precondition only a person can fix
+	// does not hold -- no room for the snapshot the service asks for, say.
+	// Offered again later like Deferred, but unlike Deferred somebody must
+	// hear about it, once.
+	Held Status = "held"
 )
 
 // TerminalPrefix marks the last line of a stream.
@@ -141,7 +152,7 @@ func ParseTerminal(line string) (s Status, reason string, ok bool) {
 	}
 	word, reason, _ := strings.Cut(rest, ": ")
 	switch Status(word) {
-	case Completed, Failed, Deferred, Blocked:
+	case Completed, Failed, Deferred, Blocked, RolledBack, Held:
 		return Status(word), reason, true
 	default:
 		// A status nobody defined is not a terminal line. Treating an

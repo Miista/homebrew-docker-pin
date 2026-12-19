@@ -230,6 +230,8 @@ func (s *Server) run(req update.Request, st *stream, do work) {
 	switch {
 	case status == update.Deferred:
 		s.logf("%s: deferred: %s", req.Service, reason)
+	case status == update.Held, status == update.RolledBack:
+		s.logf("%s: %s: %s", req.Service, status, reason)
 	case status != update.Completed:
 		s.logf("%s: failed: %s", req.Service, reason)
 	case reason != "":

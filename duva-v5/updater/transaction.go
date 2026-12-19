@@ -55,6 +55,16 @@ type Docker struct {
 	// index digest, and why. Asked after the pull: a version change's digest
 	// is not known until then. Nil blocks nothing.
 	Blocked func(image, digest string) (reason string, blocked bool)
+
+	// Replace is Recreate, reporting the image the old container ran and the
+	// one its replacement runs, by id. Used instead of Recreate when set, so
+	// the image that no longer runs can be removed afterwards.
+	Replace func(composeFile, service string) (oldImage, newImage string, err error)
+	// RemoveImage removes an image by id, unforced. Nil removes nothing.
+	RemoveImage func(id string) error
+	// Verify is what verifying an update and undoing it needs (guard.go).
+	// Nil verifies nothing.
+	Verify *Verify
 }
 
 // Git is the git access applying needs.
@@ -336,6 +346,25 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 		return update.Failed, err.Error()
 	}
 
+	// Whether this service asked to be verified, and what to snapshot:
+	// read from its running container, like the rest of its policy, and
+	// refused here, before the pull, when a label cannot mean what it says.
+	var c dockerapi.Container
+	var p *plan
+	if d.Verify != nil {
+		var err error
+		if c, err = d.Verify.Inspect(req.Service); err != nil {
+			return update.Failed, fmt.Sprintf("reading the container of %s: %v", req.Service, err)
+		}
+		if p, err = planFor(c); err != nil {
+			return update.Failed, err.Error()
+		}
+		if !c.Running {
+			// Never started by an update, so never verified by one.
+			p = nil
+		}
+	}
+
 	// The steps name the act and nothing else. Every one of them used to
 	// carry the container and the full pinned line, and a digest is 71
 	// characters -- so the panel was mostly a restatement of the row it sits
@@ -367,6 +396,10 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 		}
 	}
 
+	if p != nil {
+		return guarded(req, step, d, g, push, tmpl, file, dir, pinApart, c, p)
+	}
+
 	// pin.Compute derives the tag by stripping the base image from the ref it
 	// is given, so it is handed the tag form -- `image:tag` -- whatever was
 	// pulled. For a digest move that tag is unchanged and the digest is what
@@ -386,7 +419,15 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 	step("pinning image")
 
 	step("recreating")
-	if err := d.Recreate(file, req.Service); err != nil {
+	var oldImage, newImage string
+	replace := func() error { return d.Recreate(file, req.Service) }
+	if d.Replace != nil {
+		replace = func() (err error) {
+			oldImage, newImage, err = d.Replace(file, req.Service)
+			return err
+		}
+	}
+	if err := replace(); err != nil {
 		// Left as it is, deliberately. See the note at the top of this file:
 		// what happened to the container is not knowable from here, so the
 		// file is not touched and the state is handed to a person instead.
@@ -400,7 +441,19 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 	}
 
 	// From here the update is true whatever else happens: the container is
-	// running the new image, and the rest is record-keeping.
+	// running the new image, and the rest is record-keeping -- the commit,
+	// then the cleanup after it. With no verification the outcome was
+	// settled by the recreate, so the old image is no longer needed.
+	status, reason := record(req, step, g, push, tmpl, dir, file, out, pinApart)
+	cleanup(step, d, nil, oldImage, newImage)
+	return status, reason
+}
+
+// record commits and pushes an update that is live: the container runs the
+// new image. Every outcome is Completed, with a reason when something here
+// did not finish.
+func record(req update.Request, step func(string, ...any), g Git, push bool, tmpl, dir, file string,
+	out pin.Outcome, pinApart bool) (update.Status, string) {
 	// From and To are tags for a version change and digests for a digest move
 	// -- see the contract. Split here so a template can say "1.0 -> 1.1"
 	// without the digest fields lying about it, and so a digest move reads as
@@ -490,6 +543,21 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 // It used to also return the line as it stood before, for the rollback. There
 // is no rollback, so there is nothing to hold it for.
 func writePin(req update.Request, file, tagRef string, d Docker) (out pin.Outcome, err error) {
+	out, err = computePin(req, file, tagRef, d)
+	if err != nil {
+		return pin.Outcome{}, err
+	}
+	if !out.Changed {
+		return out, nil
+	}
+	if err := pin.Apply(file, req.Service, out); err != nil {
+		return pin.Outcome{}, err
+	}
+	return out, nil
+}
+
+// computePin is what writePin would write, without writing it.
+func computePin(req update.Request, file, tagRef string, d Docker) (pin.Outcome, error) {
 	// The digest of what was pulled, not of the tag: a digest move pulled a
 	// specific digest, and asking about the tag again could answer with
 	// whatever it points at now rather than what was decided about.
@@ -497,7 +565,7 @@ func writePin(req update.Request, file, tagRef string, d Docker) (out pin.Outcom
 	if req.Digest != "" {
 		getDigest = func(string) (string, error) { return req.Digest, nil }
 	}
-	out, err = pin.Compute(file, req.Service, tagRef, pin.Docker{
+	out, err := pin.Compute(file, req.Service, tagRef, pin.Docker{
 		GetDigest: getDigest,
 		Pull:      d.Pull,
 	})
@@ -508,12 +576,6 @@ func writePin(req update.Request, file, tagRef string, d Docker) (out pin.Outcom
 		// A locally built image has no registry digest, so pinning it would
 		// write a reference no other host can pull.
 		return pin.Outcome{}, fmt.Errorf("%s is built locally, so there is nothing to pin", req.Service)
-	}
-	if !out.Changed {
-		return out, nil
-	}
-	if err := pin.Apply(file, req.Service, out); err != nil {
-		return pin.Outcome{}, err
 	}
 	return out, nil
 }

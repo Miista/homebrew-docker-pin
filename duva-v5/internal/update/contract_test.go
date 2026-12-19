@@ -13,6 +13,8 @@ func TestTerminalRoundTrips(t *testing.T) {
 		{Completed, ""},
 		{Failed, "the container refused the image"},
 		{Completed, "opened pull request #12"},
+		{RolledBack, "unhealthy: curl: (7) Failed to connect"},
+		{Held, "not enough space on /snapshots"},
 	} {
 		line := Terminal(tc.status, tc.reason)
 		gotStatus, gotReason, ok := ParseTerminal(line)
