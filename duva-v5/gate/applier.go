@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,6 +55,15 @@ type applier struct {
 	// something nobody reads. A failed one may have left the container down
 	// and the repository dirty, which is nobody's business but a person's.
 	onFailure func(queue.Entry, string)
+	// onRolledBack is told when an apply was undone because the updated
+	// service failed its verification, and onHeld the first time an entry
+	// is held. Nil means nobody is.
+	onRolledBack, onHeld func(queue.Entry, string)
+
+	// resolve is what a tag points at now: the digest to block when a
+	// version change is rolled back, which the entry does not carry. Nil
+	// blocks only what the entry names.
+	resolve func(image, tag string) (string, error)
 
 	// retryAfter and retryMax bound the backoff between offers of a deferred
 	// apply. Zero means the defaults below.
@@ -191,6 +201,32 @@ func (a *applier) apply(e queue.Entry, l *live, unattended bool, attempt int) {
 		if a.queue != nil {
 			a.queue.MarkBlocked(e, reason, time.Now())
 		}
+	case status == update.RolledBack:
+		// Applied, failed its verification, undone: the previous version
+		// runs again. The release is bad here, so it is blocked -- by duva,
+		// with the reason -- which settles the entry and keeps it from being
+		// offered again, and a person is told, because it needs looking at.
+		a.log.Error().Msgf("%s: %s -> %s rolled back — %s", e.Service, e.From, e.To, reason)
+		a.blockRolledBack(e, reason)
+		if a.onRolledBack != nil {
+			a.onRolledBack(e, reason)
+		}
+	case status == update.Held:
+		// Nothing done, like a deferral, and offered again like one -- but
+		// for a reason only a person can fix, so somebody hears about it,
+		// once per entry.
+		a.log.Warn().Msgf("%s: held — %s", e.Service, reason)
+		first := true
+		if a.queue != nil {
+			a.queue.SetNote(e, reason)
+			first = a.queue.Held(e, reason, time.Now())
+		}
+		if first && a.onHeld != nil {
+			a.onHeld(e, reason)
+		}
+		if unattended {
+			a.retryLater(e, attempt)
+		}
 	default:
 		a.log.Error().Msgf("%s: failed — %s", e.Service, reason)
 		a.failed(e, reason)
@@ -232,6 +268,35 @@ func (a *applier) retryLater(e queue.Entry, attempt int) {
 			a.log.Warn().Msgf("%s: retry not started: %v", e.Service, err)
 		}
 	})
+}
+
+// blockRolledBack blocks the release a rollback undid. A digest move carries
+// its digest; a version change's is what its tag points at now, as when a
+// person blocks one from the page. Without a digest the entry is still
+// settled as blocked, so it is not applied again on the next tick.
+func (a *applier) blockRolledBack(e queue.Entry, reason string) {
+	if a.queue == nil {
+		return
+	}
+	now := time.Now()
+	digest := e.Digest
+	if digest == "" && a.resolve != nil {
+		d, err := a.resolve(e.Image, e.Tag)
+		if err != nil {
+			a.log.Error().Msgf("%s: could not find the digest of %s:%s to block it: %v", e.Service, e.Image, e.Tag, err)
+		}
+		digest = d
+	}
+	if digest != "" {
+		err := a.queue.Block(e.ID, digest, reason, "duva", now)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, queue.ErrAlreadyBlocked) {
+			a.log.Error().Msgf("%s: could not block %s: %v", e.Service, digest, err)
+		}
+	}
+	a.queue.MarkBlocked(e, reason, now)
 }
 
 // failed tells whoever is listening that an apply did not finish.

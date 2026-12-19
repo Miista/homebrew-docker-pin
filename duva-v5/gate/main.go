@@ -88,6 +88,12 @@ func notify(n *ntfy, host string, h *q.Handler, a *applier) {
 		a.onFailure = func(e q.Entry, reason string) {
 			n.announce(host, e, failedApply, reason)
 		}
+		a.onRolledBack = func(e q.Entry, reason string) {
+			n.announce(host, e, rolledBack, reason)
+		}
+		a.onHeld = func(e q.Entry, reason string) {
+			n.announce(host, e, held, reason)
+		}
 	}
 }
 
@@ -198,6 +204,7 @@ func New(log zerolog.Logger, opts Options) (*Gate, error) {
 	var applying q.Applier
 	if updater != nil {
 		live = newApplier(updater, cfg.ApplyTimeout, log, queue)
+		live.resolve = opts.Resolve
 		applying = live
 	} else {
 		// Legitimate, not broken: a queue with no updater queues everything

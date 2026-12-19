@@ -608,3 +608,103 @@ func TestABlockedApplyIsSettledNotAnnounced(t *testing.T) {
 		t.Errorf("tried %d times; a block is not retried", s.applyCount())
 	}
 }
+
+// --- verification -------------------------------------------------------------
+
+func rolledBackEntry() queue.Entry {
+	e := entryFor("relay")
+	e.Image = "example.com/relay"
+	return e
+}
+
+// A rollback blocks the release -- by duva, with the reason -- settles the
+// entry, and tells somebody; it is not announced as a failure as well.
+func TestV5ARolledBackApplyBlocksTheReleaseAndNotifies(t *testing.T) {
+	q := queue.NewPending()
+	e, _ := q.PutEntry(rolledBackEntry(), time.Now())
+	s := &stubActor{lines: []string{"verifying", update.Terminal(update.RolledBack, "it is unhealthy")}}
+	a := newTestApplierOver(t, s, q)
+	a.resolve = func(image, tag string) (string, error) {
+		if image != "example.com/relay" || tag != "1.0.1" {
+			t.Errorf("resolved %s:%s", image, tag)
+		}
+		return "sha256:bad", nil
+	}
+	var told []string
+	failures := 0
+	a.onRolledBack = func(e queue.Entry, reason string) { told = append(told, e.Service+": "+reason) }
+	a.onFailure = func(queue.Entry, string) { failures++ }
+
+	if err := a.StartUnattended(e); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, a)
+
+	if _, ok := q.Get("relay"); ok {
+		t.Error("the rolled-back entry is still waiting")
+	}
+	if reason, blocked := q.IsBlocked("example.com/relay", "sha256:bad"); !blocked || reason != "it is unhealthy" {
+		t.Errorf("blocked = %v (%q), want the release blocked with the reason", blocked, reason)
+	}
+	if b := q.Blocks(); len(b) != 1 || b[0].By != "duva" {
+		t.Errorf("blocks = %+v, want one by duva", b)
+	}
+	if len(told) != 1 || told[0] != "relay: it is unhealthy" || failures != 0 {
+		t.Errorf("told %v and %d failure(s), want one rollback notice", told, failures)
+	}
+	if s.applyCount() != 1 {
+		t.Errorf("applied %d times; a rollback is not retried", s.applyCount())
+	}
+}
+
+// A digest move carries the digest to block; nothing is resolved.
+func TestV5ARolledBackDigestMoveBlocksItsOwnDigest(t *testing.T) {
+	q := queue.NewPending()
+	in := rolledBackEntry()
+	in.From, in.To, in.Tag, in.Digest = "sha256:old", "sha256:moved", "latest", "sha256:moved"
+	e, _ := q.PutEntry(in, time.Now())
+	s := &stubActor{lines: []string{update.Terminal(update.RolledBack, "it restarted")}}
+	a := newTestApplierOver(t, s, q)
+	a.resolve = func(string, string) (string, error) { t.Error("resolved a digest the entry carries"); return "", nil }
+
+	if err := a.Start(e); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, a)
+	if _, blocked := q.IsBlocked("example.com/relay", "sha256:moved"); !blocked {
+		t.Error("the moved digest is not blocked")
+	}
+}
+
+// Held: nothing done, offered again like a deferral, and announced -- once
+// per entry, however many times it is held.
+func TestV5AHeldApplyNotifiesOnceAndIsRetried(t *testing.T) {
+	q := queue.NewPending()
+	e, _ := q.PutEntry(rolledBackEntry(), time.Now())
+	s := &stubActor{lines: []string{update.Terminal(update.Held, "not enough space on /snapshots")}}
+	a := newTestApplierOver(t, s, q)
+	a.retryAfter = 20 * time.Millisecond
+	var mu sync.Mutex
+	told, failures := 0, 0
+	a.onHeld = func(queue.Entry, string) { mu.Lock(); told++; mu.Unlock() }
+	a.onFailure = func(queue.Entry, string) { failures++ }
+
+	if err := a.StartUnattended(e); err != nil {
+		t.Fatal(err)
+	}
+	waitApplies(t, s, 3)
+	got, ok := q.Get("relay")
+	if !ok || got.Note != "not enough space on /snapshots" {
+		t.Errorf("entry = %+v (queued %v), want it waiting with the reason on its row", got, ok)
+	}
+	q.Remove("relay")
+	waitIdle(t, a)
+	time.Sleep(100 * time.Millisecond)
+	waitIdle(t, a)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if told != 1 || failures != 0 {
+		t.Errorf("announced %d hold(s) and %d failure(s), want one hold", told, failures)
+	}
+}

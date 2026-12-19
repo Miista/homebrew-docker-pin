@@ -241,6 +241,31 @@ func (q *Pending) MarkBlocked(e Entry, reason string, now time.Time) {
 	}))
 }
 
+// Held records that the updater held an entry -- nothing done, for a reason a
+// person must fix, such as no room for a snapshot -- and reports whether this
+// is the first time for this entry, which is the one that is announced. The
+// record is the entry's history, so a restart does not announce it again.
+func (q *Pending) Held(e Entry, reason string, now time.Time) (first bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.fail(q.st.Tx(func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM queue_events WHERE entry_id = ? AND kind = 'held'`, e.ID).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		serviceID, err := serviceOf(tx, e.ID)
+		if err != nil {
+			return err
+		}
+		first = true
+		return event(tx, e.ID, serviceID, now, "held", reason)
+	}))
+	return first
+}
+
 // SetNote records what an attempt to apply the entry said when it was put off,
 // for its row to show; "" clears it. Not an event: a deferral retried every
 // half hour would fill the history with the same sentence.

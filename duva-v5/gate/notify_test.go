@@ -194,3 +194,15 @@ func TestAFailureIsTaggedAndLoudWhileWaitingIsNot(t *testing.T) {
 		t.Errorf("queued: Priority = %q, want none", gotPriority)
 	}
 }
+
+// A rollback and a hold each say what happened and carry the updater's
+// reason, so the notification alone says what to look at.
+func TestV5ARollbackAndAHoldSayWhatHappened(t *testing.T) {
+	e := queue.Entry{Service: "relay", From: "1.2.0", To: "1.3.0", Kind: ociversion.KindMinor}
+	if _, body := message("pi", e, rolledBack, "it is unhealthy"); body != "1.2.0 → 1.3.0 (minor) — rolled back and blocked\nit is unhealthy" {
+		t.Errorf("body = %q", body)
+	}
+	if _, body := message("pi", e, held, "not enough space on /snapshots"); body != "1.2.0 → 1.3.0 (minor) — held until this is fixed\nnot enough space on /snapshots" {
+		t.Errorf("body = %q", body)
+	}
+}

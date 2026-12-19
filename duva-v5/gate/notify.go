@@ -93,6 +93,11 @@ const (
 	queued kind = iota
 	// failedApply: policy said apply, and it did not finish.
 	failedApply
+	// rolledBack: it was applied, failed its verification, and was undone;
+	// the release is now blocked.
+	rolledBack
+	// held: nothing was done, for a reason a person must fix.
+	held
 )
 
 // announce publishes one entry. Never fatal, never blocking the decision.
@@ -121,6 +126,13 @@ func (n *ntfy) announce(host string, e queue.Entry, k kind, reason string) {
 		// did not finish, so the container may be down and the repository
 		// dirty. Waiting for approval is not urgent -- it is waiting.
 		req.Header.Set("Priority", "high")
+	case rolledBack:
+		// The service is back on what it ran, so nothing is down -- but a
+		// release failed on this host and was blocked, which is news.
+		req.Header.Set("Tags", "leftwards_arrow_with_hook")
+		req.Header.Set("Priority", "high")
+	case held:
+		req.Header.Set("Tags", "warning")
 	default:
 		// package is 📦, the same icon diun uses for an available update.
 		req.Header.Set("Tags", "package")
@@ -173,6 +185,16 @@ func message(host string, e queue.Entry, k kind, reason string) (title, body str
 		// The updater's own words. Why an apply failed is its business, and a
 		// sentence composed here would be one this notifier had to keep in
 		// agreement with an updater it knows nothing about.
+		if reason != "" {
+			body += "\n" + reason
+		}
+	case rolledBack:
+		body += " — rolled back and blocked"
+		if reason != "" {
+			body += "\n" + reason
+		}
+	case held:
+		body += " — held until this is fixed"
 		if reason != "" {
 			body += "\n" + reason
 		}
