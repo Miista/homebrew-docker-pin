@@ -76,9 +76,9 @@ duva:
     # Every component's state. A named volume, so Docker seeds it with the
     # image's ownership (uid 1000).
     - duva-data:/data
-    # Snapshots taken before updating a service that asks for one (see
+    # Snapshots taken while updating a service with duva.snapshot.files (see
     # "Verifying an update"). Owned by the user duva runs as. Only needed
-    # when a service has a duva.snapshot.* label.
+    # when a service has that label.
     - /srv/duva-snapshots:/snapshots
   ports:
     # The API, for the hub's page. Bind it to the LAN address, not 0.0.0.0,
@@ -219,47 +219,52 @@ registry refused for rate limiting is treated the same way.
 
 ### Verifying an update, and undoing it
 
-A service with a healthcheck -- in its compose file, or in its image -- is
-verified after it is updated: it must report healthy within its
-healthcheck's `start_period + interval × retries` and a minute more, then
-stay healthy, without stopping or restarting, for `duva.verify.window`
-(default `5m`). Only then is the pin committed. If it fails, duva rolls it
-back: the new container goes, the old one is recreated from its saved
-configuration on its old image, the old pin is written back and nothing is
-committed. The release is then **blocked** (by `duva`, with the reason) and
-you are notified. A service without a healthcheck is updated as it always
-was; `healthcheck: disable` opts one out.
-
-What the service keeps can be snapshotted first, and restored on a
-rollback:
+A service with `duva.snapshot.files` is verified after it is updated, and
+rolled back when it fails. It must have a healthcheck, which is the
+verdict. A healthcheck alone changes nothing: a service without
+`duva.snapshot.files` is updated as it always was.
 
 ```yaml
+healthcheck:
+  test: ["CMD", "curl", "-fsS", "http://localhost:3005/health"]
 labels:
   duva.snapshot.files: /data          # container paths, comma-separated, each under a mount
-  duva.verify.window: 5m
-  # or, for state the service must dump itself:
-  duva.snapshot.cmd: pg_dump -Fc -U app app            # its stdout is the snapshot
-  duva.restore.cmd: pg_restore --clean --if-exists -U app -d app   # the snapshot is its stdin
+  duva.verify.window: 5m              # optional, default 5m
 ```
 
-Files are copied while the old container is stopped, by a short-lived
-helper container (duva's image, as root, so owners and modes are kept), and
-a restore empties each listed path before extracting: list a directory
-(`/data`), not a SQLite file beside its `-wal`. Commands run through the
-container's `sh -c`. Snapshots go to `/snapshots/<project>/<service>/<UTC
+1. While the old container is stopped, the listed paths are copied into
+   `/snapshots` by a short-lived helper container (duva's image, as root,
+   so owners and modes are kept).
+2. The new version starts, and must report healthy within its
+   healthcheck's `start_period + interval × retries` and a minute more,
+   then stay healthy, without stopping or restarting, for
+   `duva.verify.window`. Only then is the pin committed.
+3. If it fails, duva rolls it back: the new container goes, the old one is
+   recreated from its saved configuration on its old image, the files are
+   put back before it starts, the old pin is written back and nothing is
+   committed. The release is then **blocked** (by `duva`, with the reason)
+   and you are notified.
+
+Putting the files back empties each listed path first, so nothing the new
+version left there survives: list a directory (`/data`), not a SQLite file
+beside its `-wal`. Snapshots go to `/snapshots/<project>/<service>/<UTC
 time>-<old digest>/`, with a `manifest.json` that is enough to restore by
 hand, and last one update: deleted once it completes or is rolled back,
-kept only when a rollback itself failed. A label that cannot work --
-`duva.snapshot.cmd` without `duva.restore.cmd`, a path under none of the
-container's mounts, a snapshot label without a healthcheck -- is refused by
-name. Not enough room on `/snapshots` (the paths' size plus 10%), no
-`/snapshots` mount, or a failing `duva.snapshot.cmd` **holds** the update:
-nothing is changed, you are told once, and it is tried again like a
-deferral.
+kept only when a rollback itself failed. Not enough room on `/snapshots`
+(the paths' size plus 10%), no `/snapshots` mount, or the copy failing
+**holds** the update: nothing is changed, you are told once, and it is
+tried again like a deferral.
 
-After an update duva removes the image that no longer runs -- the old one,
-or the new one after a rollback -- by id and never forced, so Docker keeps
-any image another container uses or that has another tag. A failed
+A label that cannot work -- a path under none of the container's mounts,
+`duva.snapshot.files` without a healthcheck, `duva.verify.window` without
+`duva.snapshot.files` -- is refused by name. So are the snapshot command
+labels (`duva.snapshot.take`, `duva.snapshot.restore`, `duva.snapshot.image`,
+`duva.snapshot.cmd`, `duva.restore.cmd`): only `duva.snapshot.files` is
+supported.
+
+After every update duva removes the image that no longer runs -- the old
+one, or the new one after a rollback -- by id and never forced, so Docker
+keeps any image another container uses or that has another tag. A failed
 rollback leaves everything for you. Once the old image is gone, going back
 by hand pulls it again by digest. duva's own container is never verified,
 snapshotted or cleaned up after.

@@ -59,8 +59,8 @@ The soak counts from the watcher's publish time, so the build cache's
   state is one timestamp, so losing it costs a noisy run, not a rebuild.
 - **queue** holds no docker socket and talks to no registry.
 - **updater** is the only one that depends on `docker pin`.
-  - **No rollback** (v4; v5 rolls back a service with a healthcheck that
-    fails verification, see duva v5). Everything answerable is answered in a
+  - **No rollback** (v4; v5 rolls back a service with `duva.snapshot.files`
+    that fails verification, see duva v5). Everything answerable is answered in a
     precheck before the pull. A failed recreate is left alone: recreating stops and removes the old
     container before creating the replacement, so one error covers the old
     container running, gone, or a new one that will not start, and restoring
@@ -212,25 +212,28 @@ v4's components in one process: `duva serve`. Released as one image,
   `TestV5AnEditToAnotherServiceInTheSameFileDoesNotBlockAnApply` and
   `TestV5AnEditToTheServiceItselfWaits`. See `docs/duva-v5-dirty-repo.md`.
 - **v4's "No rollback" holds for a failed recreate, not for a service with
-  a healthcheck.** One with a healthcheck (the container's effective one,
-  image's included) is verified after the recreate: healthy within
-  `start_period + interval × retries + 1m`, then for `duva.verify.window`
-  (default 5m), with no stop or restart. The pin is committed only after
-  that. On failure it is rolled back (replacement removed, snapshot
-  restored, old configuration recreated on the old image, old pin written
-  back, nothing committed) and the terminal status is `rolled_back`, which
-  the queue answers by blocking the digest as `duva` and notifying. A
-  rollback that itself fails is `failed`, keeps the snapshot and leaves the
-  pin written, so `IsClean` blocks that service. `duva.snapshot.files`
-  (copied by a root helper with `VolumesFrom` between stop and remove) and
-  `duva.snapshot.cmd`/`duva.restore.cmd` (exec stdout/stdin) snapshot
-  state into `/snapshots`; no room, or no mount, is `held` (notified once
-  per entry, retried like `deferred`). A label that cannot mean what it
-  says is refused by name before the pull. No healthcheck: applied exactly
-  as before. Never duva's own container: the self-update helper applies
-  with `realDocker`, which carries no `Verify`. Held by
-  `TestV5AnUnhealthyReplacementIsRolledBack`,
-  `TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore` and
+  `duva.snapshot.files`.** That label, and only that label, turns on
+  verification, and requires a healthcheck; a healthcheck alone (image-baked
+  ones included) changes nothing. Such a service is snapshotted while
+  stopped (a root helper from duva's own image, `VolumesFrom` the old
+  container, `tar` of the listed paths into `/snapshots`), then verified
+  after the recreate: healthy within `start_period + interval × retries +
+  1m`, then for `duva.verify.window` (default 5m), with no stop or restart.
+  The pin is committed only after that. On failure it is rolled back
+  (replacement removed, the old configuration created on the old image,
+  the files put back before it starts, old pin written back, nothing
+  committed) and the terminal status is `rolled_back`, which the queue
+  answers by blocking the digest as `duva` and notifying. A rollback that
+  itself fails is `failed`, keeps the snapshot and leaves the pin written,
+  so `IsClean` blocks that service. No room or no `/snapshots` mount is
+  `held` (notified once per entry, retried like `deferred`). A label that
+  cannot mean what it says is refused by name before the pull, the
+  snapshot command labels (`duva.snapshot.take`, `.restore`, `.image`,
+  `duva.snapshot.cmd`, `duva.restore.cmd`) included. Never duva's own
+  container: the self-update helper applies with `realDocker`, which
+  carries no `Verify`. Held by `TestV5AnUnhealthyReplacementIsRolledBack`,
+  `TestV5AHealthcheckWithoutASnapshotLabelIsNotVerified`,
+  `TestV5SnapshotCommandLabelsAreRefused` and
   `TestV5AReleaseThatFailsItsHealthcheckIsRolledBack`. See
   `docs/duva-v5-snapshot-verify.md`.
 - **Cleanup is its own phase after the commit**, once it is settled which

@@ -2,7 +2,7 @@
 
 Status: built on branch `duva-v5-snapshot-verify` (2026-12-19). Where the
 build came out differently from this note, "As built" at the end says so.
-The cleanup phase was added to the design on 2026-12-19.
+Files only in v1; the cleanup phase was added to the design on 2026-12-19.
 
 ## Why
 
@@ -16,11 +16,11 @@ mean the previous image may not run on what the new one left behind.
 
 This adds, for services that opt in:
 
-1. a **snapshot** of the state the service declares, taken just before the
-   update;
+1. a **snapshot** of the files the service declares, taken while it is
+   stopped for the update;
 2. a **verdict** from the container's own Docker healthcheck, watched for a
    window after the update;
-3. on a failed verdict, a **rollback**: the snapshot restored, the previous
+3. on a failed verdict, a **rollback**: the files put back, the previous
    image back, the pin back, the release **blocked**, the operator
    **notified**.
 
@@ -36,7 +36,7 @@ of policy (`dockerapi.Labels`).
 
 ```yaml
 happier-relay:
-  healthcheck:                       # the verdict: no healthcheck, no verification
+  healthcheck:                       # the verdict; required with duva.snapshot.files
     test: ["CMD-SHELL", "curl -fsS -m 5 http://localhost:3005/health | grep -q '\"status\":\"ok\"'"]
     interval: 30s
     timeout: 10s
@@ -47,60 +47,50 @@ happier-relay:
     duva.verify.window: 5m                            # optional, default 5m
 ```
 
-or, for state that must be dumped by the service itself:
-
-```yaml
-paperless-db:
-  labels:
-    duva.snapshot.cmd: pg_dump -Fc -U paperless paperless
-    duva.restore.cmd: pg_restore --clean --if-exists -U paperless -d paperless
-```
-
 | label | means |
 |---|---|
-| `duva.snapshot.files` | container paths to copy while the container is stopped |
-| `duva.snapshot.cmd` | run in the container before the update; its **stdout** is the snapshot |
-| `duva.restore.cmd` | run in the container to restore; the snapshot is its **stdin** |
+| `duva.snapshot.files` | container paths to copy while the container is stopped; turns verification and rollback on |
 | `duva.verify.window` | how long the updated container must stay healthy (Go duration) |
 
-`files` and `cmd` may both be set. `snapshot.cmd` without `restore.cmd` is
-refused by name, as is a path in `snapshot.files` that is not under one of
-the container's mounts (a typo would otherwise snapshot nothing and restore
-nothing, silently).
+**A service is verified if and only if it has `duva.snapshot.files`**, and
+then it must have a healthcheck. A healthcheck alone changes nothing: most
+come with the image, nobody chose them as a verdict on an update, and 35
+containers on one host and 15 on the other have one. Such a service is
+applied exactly as before.
+
+Refused by name, before the pull (`failed`, the label named): a path in
+`duva.snapshot.files` that is not under one of the container's mounts (a
+typo would otherwise snapshot nothing and restore nothing, silently);
+`duva.snapshot.files` with no healthcheck; `duva.verify.window` without
+`duva.snapshot.files`; and the snapshot command labels (`duva.snapshot.take`,
+`duva.snapshot.restore`, `duva.snapshot.image`, `duva.snapshot.cmd`,
+`duva.restore.cmd`): only `duva.snapshot.files` is supported.
 
 ### Decisions this format carries
 
 - **The label decides, nothing is guessed.** An image's declared `VOLUME`s
   are a good hint for jellyfin's `/config` and a bad one for navidrome's
   `/music`; duva may *suggest* them later, never act on them.
-- **A command speaks through stdout and stdin, not a mounted directory.**
-  `docker exec` cannot add a mount to a running container, and a dump to a
-  file inside the container would need cleaning up and space there.
-  `pg_dump` and `mysqldump` write to stdout by default; `pg_restore` and
-  `mysql` read stdin.
-- **Restore replaces each listed path whole.** A listed path is deleted
+- **Restore replaces each listed path whole.** A listed path is emptied
   before the snapshot is extracted, so anything the new version created
   there is gone too. This matters for SQLite: a `-wal` file the new version
   left next to the restored database would corrupt it. List the directory
   (`/data`), not the database file, unless you know the service never runs in
   WAL mode.
-- **No verification without a healthcheck.** The healthcheck is what the
-  operator already wrote, what `docker ps` shows and what autoheal acts on.
-  A separate verify command would be a second definition of "working".
+- **The verdict is the healthcheck.** It is what the operator already wrote,
+  what `docker ps` shows and what autoheal acts on. A separate verify
+  command would be a second definition of "working".
 
 ## The apply, step by step
 
 New steps marked **(new)**. Unchanged steps keep today's behaviour.
 
 1. Precheck, pull, blocklist (unchanged).
-2. **(new) Space.** For `snapshot.files`, the listed paths' size (measured
-   by the helper, below) plus 10% must fit on `/snapshots`. If not: nothing
-   is done, the update is **held** and the operator notified.
-3. **(new) Command snapshot**, while the old container still runs:
-   `snapshot.cmd` through exec, stdout to `cmd.out`. A non-zero exit, or a
-   disk filling mid-dump, holds the update the same way.
-4. Write the pin (unchanged).
-5. Recreate, split in two:
+2. **(new) Space.** The listed paths' size (measured by a helper, below)
+   plus 10% must fit on `/snapshots`. If not: nothing is done, the update is
+   **held** and the operator notified.
+3. Write the pin (unchanged).
+4. Recreate, split in two:
    1. stop the old container;
    2. **(new) File snapshot:** a helper container with
       `VolumesFrom: [old container]` sees exactly its mounts at their
@@ -111,33 +101,28 @@ New steps marked **(new)**. Unchanged steps keep today's behaviour.
    3. remove the old container, create and start the new one (unchanged).
       The old container's inspect output is kept in memory for the rollback,
       not only in the `/tmp` dump.
-6. **(new) Verify.** Poll the new container's `State`: it must reach
+5. **(new) Verify.** Poll the new container's `State`: it must reach
    `healthy` within `start_period` + `interval` × `retries` + 1m, then stay
    `healthy` for the window. It fails on `unhealthy`, on a stop, or on a
    restart (`RestartCount` or `StartedAt` changing) -- whatever caused it,
    autoheal included: a container that did not run continuously did not
    pass. Progress goes to the stream ("verifying: healthy for 2m of 5m").
-7. Passed: **commit** the pin (moved here from before verify). Status
+6. Passed: **commit** the pin (moved here from before verify). Status
    `completed`.
-8. Failed: **roll back**:
+7. Failed: **roll back**:
    1. stop and remove the new container;
-   2. restore files: a helper with the old container's mounts (the saved
-      inspect output) deletes each listed path and extracts the tar;
-   3. create and start a container from the saved configuration on the
-      **old image** (still in the image store; pulled by digest if not);
-   4. restore through `restore.cmd`, once the old container runs;
+   2. create a container from the saved configuration on the **old image**
+      (still in the image store; pulled by digest if not), not started;
+   3. put the files back: a helper with `VolumesFrom` that container empties
+      each listed path and extracts the tar;
+   4. start it;
    5. write the old pin back. Nothing is committed: the file ends as it was;
    6. status **`rolled_back`** with the reason (the last healthcheck output).
-9. Rollback itself fails (any step in 8): stop, keep the snapshot, status
+8. Rollback itself fails (any step in 7): stop, keep the snapshot, status
    `failed` with a reason that names the snapshot directory. The pin stays
    written and uncommitted, which already blocks that service and no other
    (`IsClean`), so nothing tries again on top of it.
-10. **Clean up**, once it is settled which version runs (below).
-
-A service with a healthcheck and no snapshot label gets 6–8 without the
-restore steps: verified, and on failure the old image comes back on
-whatever data the new one left. That is the operator's statement that the
-service is stateless.
+9. **Clean up**, once it is settled which version runs (below).
 
 ## Cleanup
 
@@ -149,10 +134,10 @@ optiplex SSD reached 86% on ~400 stale images (~120 GB, removed by hand
 
 | outcome | commit | cleanup |
 |---|---|---|
-| passed (step 7) | commit the pin | delete the snapshot; remove the **old** image |
-| rolled back (step 8) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again |
-| rollback failed (step 9) | as step 9 | **none**: the snapshot, the old image and the new image all stay for the operator |
-| no healthcheck (not verified) | settled at the successful recreate: commit | remove the old image (there is no snapshot) |
+| passed (step 6) | commit the pin | delete the snapshot; remove the **old** image |
+| rolled back (step 7) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again |
+| rollback failed (step 8) | as step 8 | **none**: the snapshot, the old image and the new image all stay for the operator |
+| not verified (no `duva.snapshot.files`) | settled at the successful recreate: commit | remove the old image (there is no snapshot) |
 
 - **Best effort.** A cleanup failure is written to the stream and never
   changes the terminal status: the update, or its rollback, has already
@@ -195,7 +180,6 @@ host they were taken on.
 /snapshots/<compose project>/<service>/<UTC time>-<old digest, 12>/
     manifest.json
     files.tar.gz          from duva.snapshot.files
-    cmd.out               from duva.snapshot.cmd
 /snapshots/<compose project>/<service>/.partial-<UTC time>/   while being written
 ```
 
@@ -210,7 +194,7 @@ host they were taken on.
 - gzip, not zstd: the image is alpine, whose busybox `tar` already has it.
 - The helper needs the **host** path of `/snapshots` to bind it; duva reads
   it from its own container's mounts (it already finds its own container for
-  self-update).
+  self-update). The helper runs duva's own image, found the same way.
 - **Lifetime: one update.** Deleted by the cleanup when the update completes
   or is rolled back. Kept only when a rollback failed, until the operator
   removes it. Restic is the long-term backup; these are not.
@@ -224,19 +208,31 @@ host they were taken on.
 - Suggesting `snapshot.files` from an image's `VOLUME`s.
 - A database in another container than the service being updated
   (paperless → paperless-db): label the database's own service.
+- **Command-based snapshots** (a dump and a restore command instead of a
+  file list) were designed and deliberately left out to keep v1 simple. The
+  open questions were where the command runs and how it gets its tools: in
+  the running service (which cannot get a new mount, and whose restore then
+  runs on the failed version's data), or in a helper while the service is
+  stopped -- duva's Alpine/musl image, with tools reached through the
+  service's mounts, or an image the operator names. Their labels are
+  refused by name until that is settled.
 
 ## Tests (each rule held by one)
 
 Unit, against the `Docker` fake in `updater`:
 - a service without a healthcheck completes as today, with nothing new
+- a service with a healthcheck and no `duva.snapshot.files` is not verified:
+  completed right after the recreate, no waiting, no rollback on a later
+  unhealthy status
 - a healthy window completes and commits; the snapshot is gone
-- unhealthy → `rolled_back`, the old image recreated, the pin restored, no commit
+- unhealthy → `rolled_back`, the old image recreated, the files put back
+  before it starts, the pin restored, no commit
 - a restart inside the window fails it, healthy before and after
-- not enough space → `held`, nothing pulled-in touched, no pin written
-- `snapshot.cmd` exiting non-zero → `held`
+- not enough space → `held`, nothing touched, no pin written
+- the file snapshot failing → the old container put back, `held`
 - a rollback step failing → `failed`, snapshot kept, pin left written
-- `snapshot.cmd` without `restore.cmd` is refused by name
 - a listed path under no mount is refused
+- the snapshot command labels are refused by name
 
 Gate:
 - `rolled_back` blocks the digest and notifies; `held` notifies once and retries
@@ -251,7 +247,7 @@ Cleanup, in `updater`:
 - rolled back → the new image is removed
 - rollback failed → both images and the snapshot remain
 - a removal Docker refuses → the status is unchanged
-- a service without a healthcheck → the old image is removed after the commit
+- a service that is not verified → the old image is removed after the commit
 - old and new image ids equal → nothing is removed
 
 UI: none required for v1 (statuses are shown as text); `make test-ui` still
@@ -261,29 +257,25 @@ runs before tagging.
 
 Choices the code forced, or gaps this note left, decided the smallest way:
 
-- **Refused, like the other two refusals:** a snapshot label on a service
-  with **no healthcheck** (it would never be verified, so never restored);
-  `duva.restore.cmd` without `duva.snapshot.cmd`; a `duva.verify.window`
-  that is not a Go duration above zero; a listed path that is not absolute.
-  Refused means `failed` before the pull, with the label named.
-- **The healthcheck is the container's effective one**, so a `HEALTHCHECK`
-  in the image opts a service in as well as one in the compose file. Set
-  `healthcheck: disable` to opt out.
-- **No `/snapshots` mount** on duva, for a service that asks for a
-  snapshot: `held`, like no space.
-- **The file snapshot failing** (step 5.2, e.g. the disk filling mid-tar):
+- **Also refused by name:** a `duva.verify.window` that is not a Go
+  duration above zero, a listed path that is not absolute, and a
+  `duva.snapshot.files` that names no path.
+- **The healthcheck is the container's effective one** (the compose file's,
+  or the image's), but it only matters once `duva.snapshot.files` is set.
+- **No `/snapshots` mount** on duva, for a service with
+  `duva.snapshot.files`: `held`, like no space.
+- **The file snapshot failing** (step 4.2, e.g. the disk filling mid-tar):
   the old container is started again, the pin written back, and the update
-  is `held`, as a failing `snapshot.cmd` is. A failed remove of the old
-  container (5.3) is put back the same way and is `failed`.
+  is `held`. A failed remove of the old container (4.3) is put back the same
+  way and is `failed`.
 - **A replacement that cannot be created or will not start** is rolled back
   like one that fails verification: duva holds the old configuration either
   way. When it could not even be created, no container ran the new image,
   so there is no id to remove and the cleanup leaves the new image.
-- **"Once the old container runs" (8.4) means once it is healthy**: a
-  restore into a database that is still starting fails for reasons that
-  are not the snapshot's.
-- **Commands run through the container's `sh -c`**, so a label is a command
-  line as written.
+- **The files are put back onto the previous version created and not
+  started** (7.2–7.4), through `VolumesFrom` that container, rather than
+  onto a helper given the saved mounts before it is created: the same
+  mounts, and the previous version never runs on what the failed one left.
 - **The digest a rollback blocks:** a digest move carries it; for a version
   change the entry has none, so the queue resolves what the tag points at
   now, as blocking from the page does. The updater pulled that tag minutes
