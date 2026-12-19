@@ -1,13 +1,11 @@
 package dockerapi
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -266,93 +264,6 @@ func EnsureImage(ref string) error {
 	return Pull(ref)
 }
 
-// Exec runs a command in a running container, with stdin when it is not nil,
-// and copies what it writes to stdout and stderr. It returns the exit code.
-//
-// Over a hijacked connection rather than dockerHTTP: a command that reads its
-// stdin -- pg_restore, mysql -- needs the request's body and the response's
-// stream open at once, and stdin closed to know it has it all, which a
-// request through http.Client cannot do. No timeout, for the same reason a
-// pull has a long one: a dump is as long as the database.
-func Exec(id string, cmd []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	created, err := dockerDo(http.MethodPost, "/containers/"+id+"/exec", map[string]any{
-		"AttachStdin":  stdin != nil,
-		"AttachStdout": true,
-		"AttachStderr": true,
-		"Tty":          false,
-		"Cmd":          cmd,
-	})
-	if err != nil {
-		return -1, err
-	}
-	var ex struct {
-		ID string `json:"Id"`
-	}
-	if err := json.Unmarshal(created, &ex); err != nil || ex.ID == "" {
-		return -1, fmt.Errorf("creating an exec in %s: no id in %s", id, strings.TrimSpace(string(created)))
-	}
-
-	conn, err := net.Dial("unix", dockerSocket)
-	if err != nil {
-		return -1, fmt.Errorf("talking to the docker daemon: %w", err)
-	}
-	defer conn.Close()
-
-	body := `{"Detach":false,"Tty":false}`
-	req, err := http.NewRequest(http.MethodPost, "http://docker/"+apiVersion+"/exec/"+ex.ID+"/start", strings.NewReader(body))
-	if err != nil {
-		return -1, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "tcp")
-	if err := req.Write(conn); err != nil {
-		return -1, fmt.Errorf("starting the exec in %s: %w", id, err)
-	}
-	br := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(br, req)
-	if err != nil {
-		return -1, fmt.Errorf("starting the exec in %s: %w", id, err)
-	}
-	if resp.StatusCode != http.StatusSwitchingProtocols && resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(resp.Body)
-		return -1, fmt.Errorf("starting the exec in %s: %s: %s", id, resp.Status, strings.TrimSpace(string(msg)))
-	}
-
-	copied := make(chan error, 1)
-	if stdin != nil {
-		go func() {
-			_, err := io.Copy(conn, stdin)
-			// Closing our half is how the command learns its input ended.
-			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-				cw.CloseWrite()
-			}
-			copied <- err
-		}()
-	} else {
-		copied <- nil
-	}
-	if err := demux(br, stdout, stderr); err != nil {
-		return -1, fmt.Errorf("reading the exec's output in %s: %w", id, err)
-	}
-	if err := <-copied; err != nil {
-		return -1, fmt.Errorf("writing the exec's input in %s: %w", id, err)
-	}
-
-	inspected, err := dockerDo(http.MethodGet, "/exec/"+ex.ID+"/json", nil)
-	if err != nil {
-		return -1, err
-	}
-	var done struct {
-		ExitCode int  `json:"ExitCode"`
-		Running  bool `json:"Running"`
-	}
-	if err := json.Unmarshal(inspected, &done); err != nil {
-		return -1, fmt.Errorf("reading how the exec in %s ended: %w", id, err)
-	}
-	return done.ExitCode, nil
-}
-
 // demux splits the daemon's multiplexed stream -- an 8-byte header naming the
 // stream and the frame's length, then the frame -- into stdout and stderr,
 // until it ends. A nil writer discards its stream.
@@ -392,9 +303,15 @@ type Helper struct {
 	// Cmd is the whole command line, its first word the executable.
 	Cmd []string
 	// VolumesFrom mounts what these containers mount, where they mount it.
+	// A container that was created and not started counts.
 	VolumesFrom []string
 	// Binds are added as they are (source:destination[:mode]).
 	Binds []string
+	// Mounts are added as they are, in the API's Mount shape: for a
+	// subdirectory of a named volume, which a bind cannot name.
+	Mounts []map[string]any
+	// Timeout ends a helper that runs longer, as a failure. Zero waits.
+	Timeout time.Duration
 }
 
 // RunHelper runs a helper to the end and returns what it printed, stdout and
@@ -409,23 +326,13 @@ func RunHelper(h Helper) (string, int, error) {
 	if len(h.Cmd) == 0 {
 		return "", -1, fmt.Errorf("a helper needs a command")
 	}
-	self, err := Self()
+	image, err := HelperImage()
 	if err != nil {
 		return "", -1, err
 	}
-	raw, err := dockerDo(http.MethodGet, "/containers/"+self+"/json", nil)
-	if err != nil {
-		return "", -1, fmt.Errorf("inspecting this container: %w", err)
-	}
-	var me struct {
-		Image string `json:"Image"`
-	}
-	if err := json.Unmarshal(raw, &me); err != nil || me.Image == "" {
-		return "", -1, fmt.Errorf("reading which image this container runs: %v", err)
-	}
 
 	created, err := dockerDo(http.MethodPost, "/containers/create", map[string]any{
-		"Image":       me.Image,
+		"Image":       image,
 		"Entrypoint":  h.Cmd[:1],
 		"Cmd":         h.Cmd[1:],
 		"User":        "0:0",
@@ -434,6 +341,7 @@ func RunHelper(h Helper) (string, int, error) {
 		"HostConfig": map[string]any{
 			"VolumesFrom": h.VolumesFrom,
 			"Binds":       h.Binds,
+			"Mounts":      h.Mounts,
 			"NetworkMode": "none",
 		},
 	})
@@ -451,9 +359,29 @@ func RunHelper(h Helper) (string, int, error) {
 	if err := Start(c.ID); err != nil {
 		return "", -1, fmt.Errorf("starting a helper: %w", err)
 	}
-	code, err := Wait(c.ID)
-	if err != nil {
-		return "", -1, err
+	type ended struct {
+		code int
+		err  error
+	}
+	done := make(chan ended, 1)
+	go func() {
+		code, err := Wait(c.ID)
+		done <- ended{code, err}
+	}()
+	var limit <-chan time.Time
+	if h.Timeout > 0 {
+		limit = time.After(h.Timeout)
+	}
+	var code int
+	select {
+	case e := <-done:
+		if e.err != nil {
+			return "", -1, e.err
+		}
+		code = e.code
+	case <-limit:
+		// The deferred removal is forced, which stops it.
+		return "", -1, fmt.Errorf("%s did not finish within %s", h.Cmd[0], h.Timeout)
 	}
 	logs, err := dockerDo(http.MethodGet, "/containers/"+c.ID+"/logs?stdout=1&stderr=1", nil)
 	if err != nil {
@@ -464,6 +392,26 @@ func RunHelper(h Helper) (string, int, error) {
 		return "", code, fmt.Errorf("reading a helper's output: %w", err)
 	}
 	return out.String(), code, nil
+}
+
+// HelperImage is the image a helper runs: the one this container runs, by id,
+// found the way self-update finds it.
+func HelperImage() (string, error) {
+	self, err := Self()
+	if err != nil {
+		return "", err
+	}
+	raw, err := dockerDo(http.MethodGet, "/containers/"+self+"/json", nil)
+	if err != nil {
+		return "", fmt.Errorf("inspecting this container: %w", err)
+	}
+	var me struct {
+		Image string `json:"Image"`
+	}
+	if err := json.Unmarshal(raw, &me); err != nil || me.Image == "" {
+		return "", fmt.Errorf("reading which image this container runs: %v", err)
+	}
+	return me.Image, nil
 }
 
 // SelfMount is what this container has mounted at dest, as a bind source the
