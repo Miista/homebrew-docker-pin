@@ -36,14 +36,9 @@ type guardWorld struct {
 	created       int
 	imageOf       map[string]string // container id -> image ref
 	polls         map[string]int
-	dump          string
-	restored      string
 	removedImages []string
 
-	measureErr, archiveErr, restoreErr, dumpErr, removeImageErr error
-	// loadFailures is how many restore commands fail before one succeeds;
-	// negative is all of them.
-	loadFailures int
+	measureErr, archiveErr, restoreErr, removeImageErr error
 	// duringVerify runs at the first poll of the replacement, when the
 	// snapshot is complete and the update not yet decided.
 	duringVerify func()
@@ -73,7 +68,6 @@ func newGuardWorld(t *testing.T, labels map[string]string) *guardWorld {
 		newImageID: newImageID,
 		imageOf:    map[string]string{},
 		polls:      map[string]int{},
-		dump:       "PGDMP the old database",
 	}
 	if labels == nil {
 		labels = map[string]string{}
@@ -119,12 +113,7 @@ func (w *guardWorld) docker() Docker {
 			n := w.polls[id]
 			w.polls[id]++
 			if w.imageOf[id] != newRaw {
-				// The previous version, on what the failed one left: not
-				// healthy until its own data is back.
 				st := healthy()
-				if w.c.Labels[labelSnapshotTake] != "" && w.restored == "" {
-					st.Health = "unhealthy"
-				}
 				st.ImageID = oldImageID
 				return st, nil
 			}
@@ -135,28 +124,7 @@ func (w *guardWorld) docker() Docker {
 			st.ImageID = w.newImageID
 			return st, nil
 		},
-		EnsureImage: func(ref string) error { w.calls = append(w.calls, "ensure "+ref); return nil },
-		// The commands see the snapshot's cmd/ as /snapshot: take writes a
-		// dump there, restore reads it back.
-		Command: func(id, command, bind, rel string) error {
-			dump := filepath.Join(w.snapshots, rel, "dump")
-			if command == w.c.Labels[labelSnapshotTake] {
-				w.calls = append(w.calls, "take over "+id)
-				if w.dumpErr != nil || w.dump == "" {
-					return w.dumpErr
-				}
-				return os.WriteFile(dump, []byte(w.dump), 0o644)
-			}
-			w.calls = append(w.calls, "restore over "+id)
-			if w.loadFailures != 0 {
-				w.loadFailures--
-				return errors.New("sh exited 2: no such file")
-			}
-			b, err := os.ReadFile(dump)
-			w.restored = string(b)
-			return err
-		},
-		HelperImage:   func() (string, error) { return "sha256:duva", nil },
+		EnsureImage:   func(ref string) error { w.calls = append(w.calls, "ensure "+ref); return nil },
 		Snapshots:     w.snapshots,
 		SnapshotsBind: func() (string, error) { return w.bind, nil },
 		Free:          func(string) (uint64, error) { return w.free, nil },
@@ -415,18 +383,16 @@ func TestV5AHealthcheckWithoutASnapshotLabelIsNotVerified(t *testing.T) {
 	}
 }
 
-// A restore command or a verify window with no snapshot to go with it would
-// do nothing, so it is refused rather than ignored.
-func TestV5AVerifyLabelWithoutASnapshotIsRefused(t *testing.T) {
-	for _, k := range []string{labelSnapshotRestore, labelVerifyWindow} {
-		w := newGuardWorld(t, map[string]string{k: "5m"})
-		status, reason, _ := w.run()
-		if status != update.Failed || !strings.Contains(reason, k) || !strings.Contains(reason, labelSnapshotFiles) {
-			t.Errorf("%s: status = %s %q, want refused by name", k, status, reason)
-		}
-		if len(w.pulled) != 0 {
-			t.Errorf("%s: pulled %v before refusing", k, w.pulled)
-		}
+// A verify window with no snapshot to go with it would do nothing, so it is
+// refused rather than ignored.
+func TestV5AVerifyWindowWithoutASnapshotIsRefused(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelVerifyWindow: "5m"})
+	status, reason, _ := w.run()
+	if status != update.Failed || !strings.Contains(reason, labelVerifyWindow) || !strings.Contains(reason, labelSnapshotFiles) {
+		t.Errorf("status = %s %q, want refused by name", status, reason)
+	}
+	if len(w.pulled) != 0 {
+		t.Errorf("pulled %v before refusing", w.pulled)
 	}
 }
 
@@ -454,122 +420,6 @@ func TestV5AReplacementThatNeverBecomesHealthyIsRolledBack(t *testing.T) {
 	}
 }
 
-const (
-	takeCmd    = "cp -a /var/lib/app/. /snapshot/"
-	restoreCmd = "rm -rf /var/lib/app/* && cp -a /snapshot/. /var/lib/app/"
-)
-
-func cmdLabels() map[string]string {
-	return map[string]string{labelSnapshotTake: takeCmd, labelSnapshotRestore: restoreCmd}
-}
-
-// The commands run while the service is stopped: take between the stop and
-// the remove, over the old container's mounts; restore over the previous
-// version created and not yet started, so it never runs on what the failed
-// version left. It is healthy after. The manifest says what take left.
-func TestV5ACommandSnapshotIsTakenStoppedAndRestoredBeforeTheStart(t *testing.T) {
-	w := newGuardWorld(t, cmdLabels())
-	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
-	var m manifest
-	w.duringVerify = func() {
-		if left := w.snapshotsLeft(); len(left) == 1 {
-			json.Unmarshal([]byte(fileBytes(t, filepath.Join(left[0], manifestName))), &m)
-		}
-	}
-	status, reason, _ := w.run()
-	if status != update.RolledBack {
-		t.Fatalf("status = %s %q\n%v", status, reason, w.calls)
-	}
-	if m.Command == nil || m.Command.Take != takeCmd || m.Command.Files != 1 || m.Command.Size != int64(len(w.dump)) ||
-		m.Command.Image != "sha256:duva" || m.Archive != "" {
-		t.Errorf("manifest command = %+v, archive %q", m.Command, m.Archive)
-	}
-	order := strings.Join(w.calls, "|")
-	for _, want := range []string{
-		"stop old|take over old|remove old",
-		"create " + w.c.Image + "|restore over c2|start c2",
-	} {
-		if !strings.Contains(order, want) {
-			t.Errorf("calls = %v, want %s in that order", w.calls, want)
-		}
-	}
-	if w.restored != w.dump {
-		t.Errorf("restored %q, want what take wrote, %q", w.restored, w.dump)
-	}
-	if w.polls["c2"] == 0 {
-		t.Error("the previous version was not asked to be healthy after the restore")
-	}
-}
-
-// A service is snapshotted one way: files and commands together are refused.
-func TestV5FilesAndCommandsTogetherAreRefused(t *testing.T) {
-	labels := cmdLabels()
-	labels[labelSnapshotFiles] = "/data"
-	w := newGuardWorld(t, labels)
-	status, reason, _ := w.run()
-	if status != update.Failed || !strings.Contains(reason, "pick one") || !strings.Contains(reason, labelSnapshotFiles) {
-		t.Errorf("status = %s %q, want refused, saying to pick one", status, reason)
-	}
-	if len(w.pulled) != 0 {
-		t.Errorf("pulled %v before refusing", w.pulled)
-	}
-}
-
-// take exiting 0 with nothing in /snapshot has snapshotted nothing: the old
-// container is put back and the update held.
-func TestV5ATakeCommandThatLeavesNothingIsHeld(t *testing.T) {
-	w := newGuardWorld(t, cmdLabels())
-	w.dump = ""
-	before := fileBytes(t, w.file)
-	status, reason, _ := w.run()
-	if status != update.Held || !strings.Contains(reason, "left nothing in /snapshot") {
-		t.Fatalf("status = %s %q, want held for an empty snapshot", status, reason)
-	}
-	if fileBytes(t, w.file) != before || !w.called("start old") || w.called("remove old") {
-		t.Errorf("calls = %v: want the old container put back and its pin written back", w.calls)
-	}
-	if left := w.snapshotsLeft(); len(left) != 0 {
-		t.Errorf("snapshots left: %v", left)
-	}
-}
-
-// The command names from the design are refused by name, pointing at the
-// ones read now.
-func TestV5TheCommandLabelsDesignNamesAreRefused(t *testing.T) {
-	for old, now := range renamedLabels {
-		w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data", old: "true"})
-		status, reason, _ := w.run()
-		if status != update.Failed || !strings.Contains(reason, old+" is not supported") || !strings.Contains(reason, now) {
-			t.Errorf("%s: status = %s %q, want refused naming %s", old, status, reason, now)
-		}
-		if len(w.pulled) != 0 {
-			t.Errorf("%s: pulled %v before refusing", old, w.pulled)
-		}
-	}
-}
-
-// A restore command that fails is a rollback that failed: nothing cleaned
-// up, the snapshot kept and named, the previous version never started.
-func TestV5ARestoreCommandThatFailsFailsTheRollback(t *testing.T) {
-	w := newGuardWorld(t, cmdLabels())
-	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
-	w.loadFailures = -1
-	status, reason, _ := w.run()
-	if status != update.Failed || !strings.Contains(reason, "restoring with "+labelSnapshotRestore) {
-		t.Fatalf("status = %s %q, want the rollback failed at the restore", status, reason)
-	}
-	if w.called("start c2") {
-		t.Errorf("the previous version was started without its data: %v", w.calls)
-	}
-	left := w.snapshotsLeft()
-	if len(left) != 1 || !strings.Contains(reason, filepath.Base(left[0])) {
-		t.Errorf("snapshots %v, reason %q: want the snapshot kept and named", left, reason)
-	}
-	if len(w.removedImages) != 0 || len(w.committed) != 0 {
-		t.Errorf("removed %v, committed %v: a failed rollback cleans up nothing", w.removedImages, w.committed)
-	}
-}
-
 // --- held: nothing done, somebody told --------------------------------------
 
 func TestV5NotEnoughSpaceIsHeld(t *testing.T) {
@@ -590,16 +440,17 @@ func TestV5NotEnoughSpaceIsHeld(t *testing.T) {
 	}
 }
 
-// A take command that fails puts the old container back as it was -- started
-// again, its pin written back -- and holds the update.
-func TestV5AFailingTakeCommandIsHeld(t *testing.T) {
-	w := newGuardWorld(t, cmdLabels())
-	w.dumpErr = errors.New("sh exited 1: cp: can't stat '/var/lib/app/.'")
+// Copying the files failing (the disk filling mid-tar, say) puts the old
+// container back as it was -- started again, its pin written back -- and
+// holds the update.
+func TestV5AFailingFileSnapshotIsHeld(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
+	w.archiveErr = errors.New("tar exited 1: write error: No space left on device")
 	before := fileBytes(t, w.file)
 
 	status, reason, _ := w.run()
-	if status != update.Held || !strings.Contains(reason, labelSnapshotTake) || !strings.Contains(reason, "can't stat") {
-		t.Fatalf("status = %s %q, want held naming the command", status, reason)
+	if status != update.Held || !strings.Contains(reason, "No space left") {
+		t.Fatalf("status = %s %q, want held with tar's reason", status, reason)
 	}
 	if fileBytes(t, w.file) != before {
 		t.Error("the pin was not written back")
@@ -653,14 +504,18 @@ func TestV5AFailedRollbackStepFailsAndKeepsEverything(t *testing.T) {
 
 // --- refused by name --------------------------------------------------------
 
-func TestV5ASnapshotCommandWithoutARestoreCommandIsRefused(t *testing.T) {
-	w := newGuardWorld(t, map[string]string{labelSnapshotTake: "pg_dump app"})
-	status, reason, _ := w.run()
-	if status != update.Failed || !strings.Contains(reason, labelSnapshotTake) || !strings.Contains(reason, labelSnapshotRestore) {
-		t.Errorf("status = %s %q, want refused naming both labels", status, reason)
-	}
-	if len(w.pulled) != 0 {
-		t.Errorf("pulled %v before refusing", w.pulled)
+// Snapshot commands are not run: a container carrying any of their labels is
+// refused by name, so one written expecting them is not silently ignored.
+func TestV5SnapshotCommandLabelsAreRefused(t *testing.T) {
+	for _, k := range unsupportedLabels {
+		w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data", k: "pg_dump app"})
+		status, reason, _ := w.run()
+		if status != update.Failed || !strings.Contains(reason, k) || !strings.Contains(reason, "only "+labelSnapshotFiles) {
+			t.Errorf("%s: status = %s %q, want refused by name", k, status, reason)
+		}
+		if len(w.pulled) != 0 {
+			t.Errorf("%s: pulled %v before refusing", k, w.pulled)
+		}
 	}
 }
 
@@ -704,7 +559,7 @@ func TestV5LeftoverPartialSnapshotsAreRemovedAtStart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removePartials(root, nil)
+	removePartials(root)
 	if _, err := os.Stat(partial); !os.IsNotExist(err) {
 		t.Error("the partial snapshot is still there")
 	}

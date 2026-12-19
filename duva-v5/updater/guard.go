@@ -1,7 +1,6 @@
 package updater
 
 import (
-	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -24,28 +23,18 @@ import (
 // with a snapshot label (and has a healthcheck to be judged by); every other
 // service, a healthcheck or not, is applied exactly as before.
 
-// The labels a service opts into snapshots and a verify window with.
+// The labels a service opts into a snapshot and a verify window with.
 const (
-	labelSnapshotFiles   = "duva.snapshot.files"
-	labelSnapshotTake    = "duva.snapshot.take"
-	labelSnapshotRestore = "duva.snapshot.restore"
-	labelVerifyWindow    = "duva.verify.window"
+	labelSnapshotFiles = "duva.snapshot.files"
+	labelVerifyWindow  = "duva.verify.window"
 )
 
-// renamedLabels are names the commands had in the design, before any duva
-// read them, refused so that one written from it is not silently ignored.
-var renamedLabels = map[string]string{
-	"duva.snapshot.cmd": labelSnapshotTake,
-	"duva.restore.cmd":  labelSnapshotRestore,
+// unsupportedLabels are snapshot commands, which duva does not run: refused
+// by name, so one written expecting them is not silently ignored.
+var unsupportedLabels = []string{
+	"duva.snapshot.take", "duva.snapshot.restore", "duva.snapshot.image",
+	"duva.snapshot.cmd", "duva.restore.cmd",
 }
-
-// cmdDir is where a command snapshot keeps what its commands write, under
-// the snapshot, and where they see it.
-const (
-	cmdDir         = "cmd"
-	cmdMount       = "/snapshot"
-	commandTimeout = 10 * time.Minute
-)
 
 // defaultVerifyWindow is how long a replacement must stay healthy when its
 // service does not say.
@@ -74,14 +63,6 @@ type Verify struct {
 	// EnsureImage is for the previous image, pulled by digest if it was
 	// pruned in the meantime.
 	EnsureImage func(ref string) error
-	// Command runs a label's command line through `sh -c` in a helper
-	// container made from duva's own image, as root, with the mounts of the
-	// container id, and the snapshot's cmd/ directory (rel, under the
-	// snapshot root bind) at /snapshot. A non-zero exit, or running past
-	// commandTimeout, is an error.
-	Command func(id, command, bind, rel string) error
-	// HelperImage is the image helpers run, by id, for the manifest.
-	HelperImage func() (string, error)
 
 	// Snapshots is where the snapshot directory is in this process, and
 	// SnapshotsBind is how a helper container binds it ("" when duva has no
@@ -92,13 +73,10 @@ type Verify struct {
 	// Measure, Archive and Restore copy a container's files, through a
 	// helper: the size of each path, a tar of them written to archive (a
 	// path under the snapshot directory), and that tar put back over a
-	// container's mounts.
+	// container's mounts (one created and not yet started).
 	Measure func(id string, paths []string) (map[string]int64, error)
 	Archive func(id string, paths []string, bind, archive string) error
 	Restore func(id string, paths []string, bind, archive string) error
-	// Purge removes a snapshot this process cannot: a command running as
-	// root can leave directories only root may empty. Nil: none.
-	Purge func(bind, rel string) error
 
 	// Now, Sleep and Poll are the verification's clock.
 	Now   func() time.Time
@@ -128,79 +106,55 @@ func (v *Verify) sleep() {
 // plan is what a service asked for: how its update is verified, and what is
 // snapshotted first.
 type plan struct {
-	health      dockerapi.Healthcheck
-	window      time.Duration
-	files       []string
-	snapshotCmd string // duva.snapshot.take
-	restoreCmd  string // duva.snapshot.restore
+	health dockerapi.Healthcheck
+	window time.Duration
+	files  []string
 }
 
-func (p *plan) snapshots() bool { return len(p.files) > 0 || p.snapshotCmd != "" }
-
-// planFor reads a container's healthcheck and duva.snapshot.* labels. Nil
-// with no error is a service that asked for nothing: it is applied as it
-// always was.
+// planFor reads a container's healthcheck and duva.snapshot.files. Nil with
+// no error is a service that asked for nothing: it is applied as it always
+// was.
 //
-// A service is verified if and only if it asks for a snapshot
-// (duva.snapshot.files or duva.snapshot.take). A healthcheck alone opts into
-// nothing: most come with the image, nobody chose them as a verdict on an
-// update, and dozens of services on these hosts have one.
+// A service is verified if and only if it has duva.snapshot.files. A
+// healthcheck alone opts into nothing: most come with the image, nobody
+// chose them as a verdict on an update, and dozens of services on these
+// hosts have one.
 //
 // A label that would do nothing, or something other than what was written,
-// is refused by name rather than ignored: a take command nothing can restore
-// from, a restore command or verify window with no snapshot, a path that is
-// under none of the container's mounts (a typo would snapshot nothing and
-// restore nothing, silently), a snapshot asked for on a service with no
-// healthcheck, which could never be verified and so never restored, and the
-// commands' names from the design.
+// is refused by name rather than ignored: a snapshot command, a verify
+// window with no snapshot, a path that is under none of the container's
+// mounts (a typo would snapshot nothing and restore nothing, silently), and
+// a snapshot on a service with no healthcheck, which could never be verified
+// and so never restored.
 func planFor(c dockerapi.Container) (*plan, error) {
 	l := c.Labels
 	set := func(k string) bool { return strings.TrimSpace(l[k]) != "" }
-	for old, now := range renamedLabels {
-		if set(old) {
-			return nil, fmt.Errorf("%s is not supported; it is %s now", old, now)
+	for _, k := range unsupportedLabels {
+		if set(k) {
+			return nil, fmt.Errorf("%s is set on %s, and is not supported: only %s is", k, c.Name, labelSnapshotFiles)
 		}
 	}
-	if set(labelSnapshotFiles) && (set(labelSnapshotTake) || set(labelSnapshotRestore)) {
-		return nil, fmt.Errorf("%s and %s/%s are both set on %s: a service is snapshotted one way; "+
-			"pick one -- a command can copy files itself", labelSnapshotFiles, labelSnapshotTake, labelSnapshotRestore, c.Name)
-	}
-	if !set(labelSnapshotFiles) && !set(labelSnapshotTake) {
-		for _, k := range []string{labelSnapshotRestore, labelVerifyWindow} {
-			if set(k) {
-				return nil, fmt.Errorf("%s is set on %s without %s or %s: an update is verified, and so "+
-					"restored, only for a service that is snapshotted; add one or remove %s",
-					k, c.Name, labelSnapshotFiles, labelSnapshotTake, k)
-			}
+	if !set(labelSnapshotFiles) {
+		if set(labelVerifyWindow) {
+			return nil, fmt.Errorf("%s is set on %s without %s: an update is verified, and so restored, "+
+				"only for a service that is snapshotted; add %s or remove %s",
+				labelVerifyWindow, c.Name, labelSnapshotFiles, labelSnapshotFiles, labelVerifyWindow)
 		}
 		return nil, nil
 	}
 	if c.Health == nil {
-		return nil, fmt.Errorf("%s asks for a snapshot, but it has no healthcheck: an update is verified by the "+
-			"container's own healthcheck, so without one nothing would ever be checked or restored; "+
-			"add a healthcheck or remove the snapshot label", c.Name)
+		return nil, fmt.Errorf("%s has %s, but no healthcheck: an update is verified by the container's "+
+			"own healthcheck, so without one nothing would ever be checked or restored; "+
+			"add a healthcheck or remove %s", c.Name, labelSnapshotFiles, labelSnapshotFiles)
 	}
 
-	p := &plan{
-		health:      *c.Health,
-		window:      defaultVerifyWindow,
-		snapshotCmd: strings.TrimSpace(l[labelSnapshotTake]),
-		restoreCmd:  strings.TrimSpace(l[labelSnapshotRestore]),
-	}
+	p := &plan{health: *c.Health, window: defaultVerifyWindow}
 	if raw := strings.TrimSpace(l[labelVerifyWindow]); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d <= 0 {
 			return nil, fmt.Errorf("%s %q is not a Go duration above zero, such as 5m", labelVerifyWindow, raw)
 		}
 		p.window = d
-	}
-	switch {
-	case p.snapshotCmd != "" && p.restoreCmd == "":
-		return nil, fmt.Errorf("%s is set without %s: a snapshot nothing can restore from is not one; "+
-			"add %s or remove %s", labelSnapshotTake, labelSnapshotRestore, labelSnapshotRestore, labelSnapshotTake)
-	case p.restoreCmd != "" && p.snapshotCmd == "":
-		return nil, fmt.Errorf("%s is set without %s: there would be nothing to restore; "+
-			"add %s or remove %s", labelSnapshotRestore, labelSnapshotTake, labelSnapshotTake, labelSnapshotRestore)
 	}
 	for _, raw := range strings.Split(l[labelSnapshotFiles], ",") {
 		p0 := strings.TrimSpace(raw)
@@ -216,6 +170,9 @@ func planFor(c dockerapi.Container) (*plan, error) {
 				"keep -- a snapshot of it would be empty and a restore would do nothing", labelSnapshotFiles, clean, c.Name)
 		}
 		p.files = append(p.files, clean)
+	}
+	if len(p.files) == 0 {
+		return nil, fmt.Errorf("%s %q names no path", labelSnapshotFiles, l[labelSnapshotFiles])
 	}
 	return p, nil
 }
@@ -255,13 +212,9 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 		return update.Completed, ""
 	}
 
-	var snap *snapshot
-	if p.snapshots() {
-		var status update.Status
-		var reason string
-		if snap, status, reason = begin(step, v, req, c, p, out); snap == nil {
-			return status, reason
-		}
+	snap, status, reason := begin(step, v, req, c, p, out)
+	if snap == nil {
+		return status, reason
 	}
 
 	if err := pin.Apply(file, req.Service, out); err != nil {
@@ -285,18 +238,11 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 	// Between the stop and the remove: the container is not running, so its
 	// files are consistent, and it still exists, so a helper can mount
 	// exactly what it mounts.
-	if snap != nil {
-		if len(p.files) > 0 {
-			step("snapshotting %s", strings.Join(p.files, ", "))
-		}
-		if p.snapshotCmd != "" {
-			step("snapshotting with %s", labelSnapshotTake)
-		}
-		if err := snap.finish(v, c, p); err != nil {
-			snap.discard()
-			return putBack(step, v, file, req, c, out, update.Held,
-				fmt.Sprintf("the snapshot of %s could not be taken, so nothing was changed: %v", req.Service, err))
-		}
+	step("snapshotting %s", strings.Join(p.files, ", "))
+	if err := snap.finish(v, c, p); err != nil {
+		snap.discard()
+		return putBack(step, v, file, req, c, out, update.Held,
+			fmt.Sprintf("the snapshot of %s could not be taken, so nothing was changed: %v", req.Service, err))
 	}
 
 	if err := v.Remove(c.ID); err != nil {
@@ -318,7 +264,7 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 
 	// Passed: the new version is what runs. Commit, then clean up after it.
 	newImage := imageRun(v, newID)
-	status, reason := record(req, step, g, push, tmpl, dir, file, out, pinApart)
+	status, reason = record(req, step, g, push, tmpl, dir, file, out, pinApart)
 	cleanup(step, d, snap, c.ImageID, newImage)
 	return status, reason
 }
@@ -358,9 +304,9 @@ func cleanup(step func(string, ...any), d Docker, snap *snapshot, gone, kept str
 }
 
 // begin checks, while the old container still runs, that the snapshot can be
-// taken: somewhere to keep it, and room for the files. It starts the
-// snapshot's directory. Nil with a
-// status when the update is not to go ahead; nothing has been changed then.
+// taken -- somewhere to keep it, and room for the files -- and starts its
+// directory. Nil with a status when the update is not to go ahead; nothing
+// has been changed then.
 func begin(step func(string, ...any), v *Verify, req update.Request, c dockerapi.Container, p *plan, out pin.Outcome) (*snapshot, update.Status, string) {
 	bind := ""
 	if v.SnapshotsBind != nil {
@@ -495,9 +441,9 @@ func withOutput(why string, st dockerapi.State) string {
 
 // rollback puts back what the update replaced, in order: the replacement
 // gone; a container from the old configuration on the old image, created and
-// not started; the snapshot's files, then its restore command, put back onto
-// that container's mounts; the container started and healthy; and the old
-// pin. Nothing is committed, so the file ends as it was.
+// not started; the snapshot's files put back onto that container's mounts;
+// the container started; and the old pin. Nothing is committed, so the file
+// ends as it was.
 //
 // When a step fails it stops there: the snapshot is kept, the pin stays
 // written and uncommitted -- which blocks this service and no other -- and
@@ -540,24 +486,15 @@ func rollback(step func(string, ...any), d Docker, file string, req update.Reque
 	if err != nil {
 		return fail("creating the previous version", err)
 	}
-	if snap != nil && len(p.files) > 0 {
+	if snap != nil {
 		step("restoring %s", strings.Join(p.files, ", "))
 		if err := snap.restoreFiles(v, oldID, p); err != nil {
 			return fail("restoring "+strings.Join(p.files, ", "), err)
 		}
 	}
-	if snap != nil && p.restoreCmd != "" {
-		step("restoring with %s", labelSnapshotRestore)
-		if err := snap.command(v, oldID, p.restoreCmd); err != nil {
-			return fail("restoring with "+labelSnapshotRestore, err)
-		}
-	}
 	step("starting the previous version")
 	if err := v.Start(oldID); err != nil {
 		return fail("starting the previous version", err)
-	}
-	if why, ok := watch(step, v, oldID, p.health, 0); !ok {
-		return fail("waiting for the previous version to be healthy", errors.New(why))
 	}
 	if err := compose.PinImage(file, req.Service, out.OldRaw); err != nil {
 		return fail("writing the previous pin back", err)

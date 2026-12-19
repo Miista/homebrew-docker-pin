@@ -119,15 +119,7 @@ func New(log zerolog.Logger, blocked func(image, digest string) (string, bool)) 
 		log.Info().Msg(settings.EnvVar(settings.GitPush) + " is off: commits stay local")
 	}
 	// A snapshot interrupted by a restart is never one to restore from.
-	// What a command wrote as root is purged by a helper.
-	purgeRel := func(rel string) error {
-		bind, err := dockerapi.SelfMount(snapshotsDir)
-		if err != nil || bind == "" {
-			return fmt.Errorf("no %s mount to purge through: %v", snapshotsDir, err)
-		}
-		return purge(bind, rel)
-	}
-	for _, p := range removePartials(snapshotsDir, purgeRel) {
+	for _, p := range removePartials(snapshotsDir) {
 		log.Warn().Msgf("removed %s, a snapshot an earlier run did not finish", p)
 	}
 	return &Server{

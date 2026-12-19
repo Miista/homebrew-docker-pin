@@ -303,15 +303,9 @@ type Helper struct {
 	// Cmd is the whole command line, its first word the executable.
 	Cmd []string
 	// VolumesFrom mounts what these containers mount, where they mount it.
-	// A container that was created and not started counts.
 	VolumesFrom []string
 	// Binds are added as they are (source:destination[:mode]).
 	Binds []string
-	// Mounts are added as they are, in the API's Mount shape: for a
-	// subdirectory of a named volume, which a bind cannot name.
-	Mounts []map[string]any
-	// Timeout ends a helper that runs longer, as a failure. Zero waits.
-	Timeout time.Duration
 }
 
 // RunHelper runs a helper to the end and returns what it printed, stdout and
@@ -326,13 +320,23 @@ func RunHelper(h Helper) (string, int, error) {
 	if len(h.Cmd) == 0 {
 		return "", -1, fmt.Errorf("a helper needs a command")
 	}
-	image, err := HelperImage()
+	self, err := Self()
 	if err != nil {
 		return "", -1, err
 	}
+	raw, err := dockerDo(http.MethodGet, "/containers/"+self+"/json", nil)
+	if err != nil {
+		return "", -1, fmt.Errorf("inspecting this container: %w", err)
+	}
+	var me struct {
+		Image string `json:"Image"`
+	}
+	if err := json.Unmarshal(raw, &me); err != nil || me.Image == "" {
+		return "", -1, fmt.Errorf("reading which image this container runs: %v", err)
+	}
 
 	created, err := dockerDo(http.MethodPost, "/containers/create", map[string]any{
-		"Image":       image,
+		"Image":       me.Image,
 		"Entrypoint":  h.Cmd[:1],
 		"Cmd":         h.Cmd[1:],
 		"User":        "0:0",
@@ -341,7 +345,6 @@ func RunHelper(h Helper) (string, int, error) {
 		"HostConfig": map[string]any{
 			"VolumesFrom": h.VolumesFrom,
 			"Binds":       h.Binds,
-			"Mounts":      h.Mounts,
 			"NetworkMode": "none",
 		},
 	})
@@ -359,29 +362,9 @@ func RunHelper(h Helper) (string, int, error) {
 	if err := Start(c.ID); err != nil {
 		return "", -1, fmt.Errorf("starting a helper: %w", err)
 	}
-	type ended struct {
-		code int
-		err  error
-	}
-	done := make(chan ended, 1)
-	go func() {
-		code, err := Wait(c.ID)
-		done <- ended{code, err}
-	}()
-	var limit <-chan time.Time
-	if h.Timeout > 0 {
-		limit = time.After(h.Timeout)
-	}
-	var code int
-	select {
-	case e := <-done:
-		if e.err != nil {
-			return "", -1, e.err
-		}
-		code = e.code
-	case <-limit:
-		// The deferred removal is forced, which stops it.
-		return "", -1, fmt.Errorf("%s did not finish within %s", h.Cmd[0], h.Timeout)
+	code, err := Wait(c.ID)
+	if err != nil {
+		return "", -1, err
 	}
 	logs, err := dockerDo(http.MethodGet, "/containers/"+c.ID+"/logs?stdout=1&stderr=1", nil)
 	if err != nil {
@@ -392,26 +375,6 @@ func RunHelper(h Helper) (string, int, error) {
 		return "", code, fmt.Errorf("reading a helper's output: %w", err)
 	}
 	return out.String(), code, nil
-}
-
-// HelperImage is the image a helper runs: the one this container runs, by id,
-// found the way self-update finds it.
-func HelperImage() (string, error) {
-	self, err := Self()
-	if err != nil {
-		return "", err
-	}
-	raw, err := dockerDo(http.MethodGet, "/containers/"+self+"/json", nil)
-	if err != nil {
-		return "", fmt.Errorf("inspecting this container: %w", err)
-	}
-	var me struct {
-		Image string `json:"Image"`
-	}
-	if err := json.Unmarshal(raw, &me); err != nil || me.Image == "" {
-		return "", fmt.Errorf("reading which image this container runs: %v", err)
-	}
-	return me.Image, nil
 }
 
 // SelfMount is what this container has mounted at dest, as a bind source the
