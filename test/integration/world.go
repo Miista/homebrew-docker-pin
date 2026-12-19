@@ -175,6 +175,10 @@ func (s *Scenario) Push(repo, tag string, content ...string) {
 		s.pushUpdater(tag, marker)
 		return
 	}
+	if strings.HasPrefix(repo, guardedPrefix) {
+		s.pushGuarded(repo, tag, marker)
+		return
+	}
 	dir := s.scratch("build")
 
 	main := fmt.Sprintf(`package main
@@ -216,6 +220,73 @@ func main() {
 	// cannot see a stale one, whoever left it.
 	_ = exec.Command("docker", "rmi", "-f", ref).Run()
 
+	s.docker("build", "-q", "-t", ref, dir)
+	s.docker("push", "-q", ref)
+	s.pushed = append(s.pushed, ref)
+}
+
+// guardedPrefix marks a repository whose images keep state in /data and
+// answer a healthcheck, for the scenarios about verifying an update.
+const guardedPrefix = "guarded-"
+
+// pushGuarded publishes an image for a verified service. Its behaviour is the
+// words in marker, so a test says what a release does by how it pushes it:
+//
+//	"unhealthy"  its healthcheck (`/sleeper health`) fails
+//	"migrate"    on start it rewrites /data/state.txt and adds /data/extra.txt
+//
+// Without "migrate" it writes /data/state.txt only when there is none, so the
+// previous version started again after a rollback leaves whatever it finds.
+func (s *Scenario) pushGuarded(repo, tag, marker string) {
+	s.t.Helper()
+	dir := s.scratch("guarded")
+	main := fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+const marker = %q
+const version = %q
+
+func has(word string) bool { return strings.Contains(" "+marker+" ", " "+word+" ") }
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "health" {
+		if has("unhealthy") {
+			fmt.Println("this release is broken")
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if has("migrate") {
+		os.WriteFile("/data/state.txt", []byte("migrated by "+version), 0o644)
+		os.WriteFile("/data/extra.txt", []byte("left by "+version), 0o644)
+	} else if _, err := os.Stat("/data/state.txt"); err != nil {
+		os.WriteFile("/data/state.txt", []byte("written by "+version), 0o644)
+	}
+	for {
+		fmt.Println("alive: " + marker)
+		time.Sleep(5 * time.Second)
+	}
+}
+`, marker, tag)
+	s.writeFile(filepath.Join(dir, "main.go"), main)
+	s.writeFile(filepath.Join(dir, "go.mod"), "module sleeper\n\ngo 1.22\n")
+	s.writeFile(filepath.Join(dir, "Dockerfile"),
+		"FROM scratch\nCOPY sleeper /sleeper\nCMD [\"/sleeper\"]\n")
+
+	build := exec.Command("go", "build", "-ldflags", "-s -w", "-o", "sleeper", ".")
+	build.Dir = dir
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+	if out, err := build.CombinedOutput(); err != nil {
+		s.t.Fatalf("building the guarded image binary: %v\n%s", err, out)
+	}
+	ref := fmt.Sprintf("%s/%s:%s", registryHost, repo, tag)
+	_ = exec.Command("docker", "rmi", "-f", ref).Run()
 	s.docker("build", "-q", "-t", ref, dir)
 	s.docker("push", "-q", ref)
 	s.pushed = append(s.pushed, ref)

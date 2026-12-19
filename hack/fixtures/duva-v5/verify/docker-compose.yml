@@ -1,0 +1,61 @@
+# The receiver that stands in for ntfy, shared by every scenario that asserts
+# on what was announced.
+include:
+  - common/ntfy.yml
+
+# A service that opts into verification: it has a healthcheck, and it asks
+# for /data to be snapshotted before an update.
+#
+# Its image is built by the harness from the words it is pushed with (see
+# pushGuarded): "unhealthy" makes its healthcheck fail, and "migrate" makes it
+# rewrite /data/state.txt and add /data/extra.txt when it starts, as a release
+# with a database migration would. A test pushes the 1.0.1 it is about.
+#
+# The image carries no digest: the suite pins it with docker pin before any of
+# this runs.
+services:
+  app:
+    image: localhost:5555/guarded-app:1.0.0
+    container_name: guarded-app
+    volumes:
+      - guarded-data:/data
+    healthcheck:
+      test: ["CMD", "/sleeper", "health"]
+      interval: 1s
+      timeout: 2s
+      retries: 2
+      start_period: 0s
+    labels:
+      duva.include: '^1\.0\.\d+$'
+      duva.auto: patch
+      duva.snapshot.files: /data
+      duva.verify.window: 5s
+
+  # duva v5, as in every v5 fixture, plus the snapshot directory.
+  duva:
+    image: duva:integration
+    command: ["serve"]
+    user: "${UID}:${GID}"
+    group_add:
+      - "${DOCKER_GID}"
+    environment:
+      DUVA_SETTING_HOST: integration
+      DUVA_SETTING_SCHEDULE: "0 3 * * *"
+      DUVA_SETTING_LOG_LEVEL: debug
+      DUVA_SETTING_API_TOKEN: integration-token
+      DUVA_SETTING_NTFY_ENDPOINT: http://ntfy:8080
+      DUVA_SETTING_NTFY_TOPIC: duva
+      DUVA_SETTING_REPO: ${PROJECT_DIR}
+      DUVA_SETTING_COMMIT_TEMPLATE: "pin {{.Container}} to {{if eq .OldVersion .NewVersion}}{{.NewDigest}}{{else}}{{.NewVersion}}{{end}}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${PROJECT_DIR}:${PROJECT_DIR}
+      - ./data:/data
+      # Where snapshots are kept; the test creates it, writable by duva.
+      - ./snapshots:/snapshots
+      - ./certs/cert.pem:/etc/ssl/certs/ca-certificates.crt:ro
+    extra_hosts:
+      - localhost:host-gateway
+
+volumes:
+  guarded-data:
