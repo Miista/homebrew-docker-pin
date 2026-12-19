@@ -136,7 +136,16 @@ func isRepoBusy(stderr string) bool {
 func gitCmd(dir string, args ...string) *exec.Cmd {
 	// The compose directory is a mounted volume, so its files belong to
 	// whoever owns them on the host rather than to the user this runs as.
-	full := append([]string{"-C", dir, "-c", "safe.directory=" + dir}, args...)
+	//
+	// Housekeeping in the foreground. After a commit, pull or rebase git starts
+	// `git maintenance run --auto --detach`, which forks, leaves its session
+	// and is handed to PID 1. In the image that is duva, which waits only for
+	// the commands it started, so every commit left a zombie git behind. Not
+	// detaching keeps the maintenance inside the command duva waits for.
+	// gc.autoDetach is what older git reads instead. Held by
+	// TestV5ACommitLeavesNoZombieBehind.
+	full := append([]string{"-C", dir, "-c", "safe.directory=" + dir,
+		"-c", "maintenance.autoDetach=false", "-c", "gc.autoDetach=false"}, args...)
 	return exec.Command("git", full...)
 }
 

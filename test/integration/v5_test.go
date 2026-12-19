@@ -80,6 +80,44 @@ func TestV5AppliesWhatPolicyAllows(t *testing.T) {
 	})
 }
 
+// A commit leaves nothing behind in duva's container.
+//
+// duva is PID 1 in its image, and PID 1 inherits every orphan. git's
+// `maintenance run --auto --detach` after a commit was one: it forked away
+// from the commit duva waited for and, once it exited, stayed a zombie, one
+// per applied update for as long as the container ran.
+func TestV5ACommitLeavesNoZombieBehind(t *testing.T) {
+	s := Up(t, "duva-v5/within-policy")
+	s.PushUpdates()
+	s.Pin("app")
+	s.Start()
+
+	if got := s.Log(); !strings.Contains(got, "pin app to 1.0.1") {
+		t.Fatalf("nothing was committed, so there is nothing to look behind:\n  got %s", got)
+	}
+
+	// A detached maintenance with nothing to do exits within milliseconds of
+	// the commit, but there is no event to wait for when it does: a zombie
+	// is the absence of a wait. So this holds a short while and then looks,
+	// which is the honest way to check that something did NOT happen.
+	time.Sleep(3 * time.Second)
+
+	// Listed from inside, with the image's own ps. Not `docker top`: it lists
+	// the container's cgroup, and a process leaves its cgroup as it exits, so
+	// a zombie is exactly what docker top can never show.
+	top := s.docker("exec", s.Container("duva"), "ps", "-o", "pid,ppid,stat,comm")
+	var zombies []string
+	for _, line := range strings.Split(top, "\n")[1:] {
+		if f := strings.Fields(line); len(f) >= 3 && strings.HasPrefix(f[2], "Z") {
+			zombies = append(zombies, line)
+		}
+	}
+	if len(zombies) > 0 {
+		t.Errorf("duva's container holds %d zombie(s) after one apply:\n%s",
+			len(zombies), indent(top))
+	}
+}
+
 // An uncommitted edit blocks only the file it is in. Someone mid-edit in one
 // compose file used to stop every apply on the host; here the edit is in
 // another file, and one more is staged, and the apply goes through without
