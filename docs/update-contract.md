@@ -108,16 +108,31 @@ status: completed
 status: failed: the container refused the new image
 status: deferred: the repository has uncommitted changes
 status: blocked: missing migrations
+status: rolled_back: it is unhealthy; the healthcheck said: connection refused
+status: held: not enough space on /snapshots for relay's snapshot
 ```
 
-Only `completed`, `failed`, `deferred` and `blocked` are terminal. `deferred`
+Only `completed`, `failed`, `deferred`, `blocked`, `rolled_back` and `held`
+are terminal. `deferred`
 means nothing was done because a precondition does not hold *yet* (a dirty
 working tree); the queue keeps the entry, raises no failure notification, and
 offers it again later. `blocked` (duva v5) means nothing was done because the
 release is on the blocklist -- checked once its digest is known, after the
 pull for a version change; the reason is the block's. The queue settles the
 entry as blocked, notifies nobody and does not retry. An updater with no
-blocklist never answers it. **A status nobody defined is not
+blocklist never answers it.
+
+`rolled_back` (duva v5) means the work was done, the result failed the
+updater's verification, and it was undone: what ran before runs again and
+nothing was recorded. The reason says why it failed. The queue blocks the
+release's digest (actor `duva`, the reason as the block's), settles the
+entry and **notifies**. `held` (duva v5) means nothing was done, because a
+precondition only a person can fix does not hold -- no room for a
+snapshot, say. The queue keeps the entry and offers it again like
+`deferred`, but unlike `deferred` it **notifies**, once per entry. An
+updater that neither verifies nor snapshots never answers either; a queue
+too old to know them leaves them as progress, and its timeout catches it.
+**A status nobody defined is not
 terminal** — a typo would otherwise read as success, where leaving it as
 progress means the queue's timeout catches it.
 

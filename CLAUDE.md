@@ -59,8 +59,9 @@ The soak counts from the watcher's publish time, so the build cache's
   state is one timestamp, so losing it costs a noisy run, not a rebuild.
 - **queue** holds no docker socket and talks to no registry.
 - **updater** is the only one that depends on `docker pin`.
-  - **No rollback.** Everything answerable is answered in a precheck before the
-    pull. A failed recreate is left alone: recreating stops and removes the old
+  - **No rollback** (v4; v5 rolls back a service with a healthcheck that
+    fails verification, see duva v5). Everything answerable is answered in a
+    precheck before the pull. A failed recreate is left alone: recreating stops and removes the old
     container before creating the replacement, so one error covers the old
     container running, gone, or a new one that will not start, and restoring
     the pin is wrong in some of those. `IsClean` then blocks the next apply.
@@ -210,6 +211,36 @@ v4's components in one process: `duva serve`. Released as one image,
   and no other. Held by `TestV5AnEditElsewhereDoesNotBlockAnApply`,
   `TestV5AnEditToAnotherServiceInTheSameFileDoesNotBlockAnApply` and
   `TestV5AnEditToTheServiceItselfWaits`. See `docs/duva-v5-dirty-repo.md`.
+- **v4's "No rollback" holds for a failed recreate, not for a service with
+  a healthcheck.** One with a healthcheck (the container's effective one,
+  image's included) is verified after the recreate: healthy within
+  `start_period + interval × retries + 1m`, then for `duva.verify.window`
+  (default 5m), with no stop or restart. The pin is committed only after
+  that. On failure it is rolled back (replacement removed, snapshot
+  restored, old configuration recreated on the old image, old pin written
+  back, nothing committed) and the terminal status is `rolled_back`, which
+  the queue answers by blocking the digest as `duva` and notifying. A
+  rollback that itself fails is `failed`, keeps the snapshot and leaves the
+  pin written, so `IsClean` blocks that service. `duva.snapshot.files`
+  (copied by a root helper with `VolumesFrom` between stop and remove) and
+  `duva.snapshot.cmd`/`duva.restore.cmd` (exec stdout/stdin) snapshot
+  state into `/snapshots`; no room, or no mount, is `held` (notified once
+  per entry, retried like `deferred`). A label that cannot mean what it
+  says is refused by name before the pull. No healthcheck: applied exactly
+  as before. Never duva's own container: the self-update helper applies
+  with `realDocker`, which carries no `Verify`. Held by
+  `TestV5AnUnhealthyReplacementIsRolledBack`,
+  `TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore` and
+  `TestV5AReleaseThatFailsItsHealthcheckIsRolledBack`. See
+  `docs/duva-v5-snapshot-verify.md`.
+- **Cleanup is its own phase after the commit**, once it is settled which
+  version runs: the snapshot is deleted and the image that no longer runs
+  removed (the old one after a pass or an unverified update, the new one
+  after a rollback; nothing after a failed rollback). By image id, never
+  forced, so Docker refuses an image anything else uses or tags; skipped
+  when the ids are equal. Best effort: it never changes the terminal
+  status. Held by `TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome`
+  and `TestV5TheSameImageOldAndNewIsNotRemoved`.
 - An image that declares `VOLUME` broke two things in `dockerapi`, both fixed:
   `containerID` must match `/containers/<id>/`, not any 64-hex string, and
   `createSpec` must not bind what compose already put in `HostConfig.Mounts`.

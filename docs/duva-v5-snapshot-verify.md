@@ -1,6 +1,8 @@
 # duva v5: verify an update, and undo it when it fails
 
-Status: design, not built. Branch `duva-v5-snapshot-verify`.
+Status: built on branch `duva-v5-snapshot-verify` (2026-12-19). Where the
+build came out differently from this note, "As built" at the end says so.
+The cleanup phase was added to the design on 2026-12-19.
 
 ## Why
 
@@ -115,8 +117,8 @@ New steps marked **(new)**. Unchanged steps keep today's behaviour.
    restart (`RestartCount` or `StartedAt` changing) -- whatever caused it,
    autoheal included: a container that did not run continuously did not
    pass. Progress goes to the stream ("verifying: healthy for 2m of 5m").
-7. Passed: **commit** the pin (moved here from before verify), delete the
-   snapshot. Status `completed`.
+7. Passed: **commit** the pin (moved here from before verify). Status
+   `completed`.
 8. Failed: **roll back**:
    1. stop and remove the new container;
    2. restore files: a helper with the old container's mounts (the saved
@@ -125,17 +127,48 @@ New steps marked **(new)**. Unchanged steps keep today's behaviour.
       **old image** (still in the image store; pulled by digest if not);
    4. restore through `restore.cmd`, once the old container runs;
    5. write the old pin back. Nothing is committed: the file ends as it was;
-   6. delete the snapshot;
-   7. status **`rolled_back`** with the reason (the last healthcheck output).
+   6. status **`rolled_back`** with the reason (the last healthcheck output).
 9. Rollback itself fails (any step in 8): stop, keep the snapshot, status
    `failed` with a reason that names the snapshot directory. The pin stays
    written and uncommitted, which already blocks that service and no other
    (`IsClean`), so nothing tries again on top of it.
+10. **Clean up**, once it is settled which version runs (below).
 
 A service with a healthcheck and no snapshot label gets 6–8 without the
 restore steps: verified, and on failure the old image comes back on
 whatever data the new one left. That is the operator's statement that the
 service is stateless.
+
+## Cleanup
+
+Commit and cleanup are separate phases. Commit records what was decided;
+cleanup runs once it is settled which version runs, and removes what the
+host no longer needs. duva never used to remove the image it replaced: the
+optiplex SSD reached 86% on ~400 stale images (~120 GB, removed by hand
+2026-12-17). This fixes it where it starts.
+
+| outcome | commit | cleanup |
+|---|---|---|
+| passed (step 7) | commit the pin | delete the snapshot; remove the **old** image |
+| rolled back (step 8) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again |
+| rollback failed (step 9) | as step 9 | **none**: the snapshot, the old image and the new image all stay for the operator |
+| no healthcheck (not verified) | settled at the successful recreate: commit | remove the old image (there is no snapshot) |
+
+- **Best effort.** A cleanup failure is written to the stream and never
+  changes the terminal status: the update, or its rollback, has already
+  happened.
+- **By image id, never forced** (`DELETE /images/{id}?force=false`), so
+  Docker itself refuses an image another container uses or that carries
+  another tag. That keeps images duva did not put there safe, such as one
+  built locally and run on demand. duva removes only the image of the
+  service it just updated, by the id that service's container ran: the old
+  id from the inspect the recreate already does, the new one read from the
+  replacement before a rollback removes it.
+- **Nothing is removed when the old and new ids are equal**: a digest move
+  can resolve to the same image on this architecture.
+- duva's own self-update is left out, like verification and snapshots.
+- After a passed update the old image is gone from the host, so a later
+  rollback by hand pulls it again by digest.
 
 ## The contract
 
@@ -178,9 +211,9 @@ host they were taken on.
 - The helper needs the **host** path of `/snapshots` to bind it; duva reads
   it from its own container's mounts (it already finds its own container for
   self-update).
-- **Lifetime: one update.** Deleted when the update completes or is rolled
-  back. Kept only when a rollback failed, until the operator removes it.
-  Restic is the long-term backup; these are not.
+- **Lifetime: one update.** Deleted by the cleanup when the update completes
+  or is rolled back. Kept only when a rollback failed, until the operator
+  removes it. Restic is the long-term backup; these are not.
 
 ## Not in this version
 
@@ -213,5 +246,49 @@ Integration (`-tags integration`, local registry and daemon):
   the old content while the new version's extra file is gone
 - the same with a passing healthcheck completes and leaves no snapshot
 
+Cleanup, in `updater`:
+- passed → the old image is removed
+- rolled back → the new image is removed
+- rollback failed → both images and the snapshot remain
+- a removal Docker refuses → the status is unchanged
+- a service without a healthcheck → the old image is removed after the commit
+- old and new image ids equal → nothing is removed
+
 UI: none required for v1 (statuses are shown as text); `make test-ui` still
 runs before tagging.
+
+## As built
+
+Choices the code forced, or gaps this note left, decided the smallest way:
+
+- **Refused, like the other two refusals:** a snapshot label on a service
+  with **no healthcheck** (it would never be verified, so never restored);
+  `duva.restore.cmd` without `duva.snapshot.cmd`; a `duva.verify.window`
+  that is not a Go duration above zero; a listed path that is not absolute.
+  Refused means `failed` before the pull, with the label named.
+- **The healthcheck is the container's effective one**, so a `HEALTHCHECK`
+  in the image opts a service in as well as one in the compose file. Set
+  `healthcheck: disable` to opt out.
+- **No `/snapshots` mount** on duva, for a service that asks for a
+  snapshot: `held`, like no space.
+- **The file snapshot failing** (step 5.2, e.g. the disk filling mid-tar):
+  the old container is started again, the pin written back, and the update
+  is `held`, as a failing `snapshot.cmd` is. A failed remove of the old
+  container (5.3) is put back the same way and is `failed`.
+- **A replacement that cannot be created or will not start** is rolled back
+  like one that fails verification: duva holds the old configuration either
+  way. When it could not even be created, no container ran the new image,
+  so there is no id to remove and the cleanup leaves the new image.
+- **"Once the old container runs" (8.4) means once it is healthy**: a
+  restore into a database that is still starting fails for reasons that
+  are not the snapshot's.
+- **Commands run through the container's `sh -c`**, so a label is a command
+  line as written.
+- **The digest a rollback blocks:** a digest move carries it; for a version
+  change the entry has none, so the queue resolves what the tag points at
+  now, as blocking from the page does. The updater pulled that tag minutes
+  earlier. Without one the entry is still settled as blocked.
+- **`held` is announced once per entry** by a `held` event in its history,
+  so a restart does not announce it again. Like `deferred`, an unattended
+  one is retried with the same backoff and a click is not.
+- The progress lines are on the stream only, not in duva's log.
