@@ -316,34 +316,47 @@ func preRecreateDump(service string) string {
 // original to anything that refers to it -- including compose, which keeps
 // managing it because its labels come across untouched.
 func Recreate(composeFile, service string) error {
+	_, _, err := RecreateImages(composeFile, service)
+	return err
+}
+
+// RecreateImages is Recreate, reporting the image the old container ran and
+// the one its replacement runs, by id, so that the one no longer needed can
+// be removed. An id it could not read is "".
+func RecreateImages(composeFile, service string) (oldImage, newImage string, err error) {
 	id, err := findContainer(service)
 	if err != nil {
-		return err
+		return "", "", err
 	}
 
 	raw, err := dockerDo(http.MethodGet, "/containers/"+id+"/json", nil)
 	if err != nil {
-		return fmt.Errorf("inspecting %s: %w", service, err)
+		return "", "", fmt.Errorf("inspecting %s: %w", service, err)
 	}
 	var spec containerSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
-		return fmt.Errorf("reading the configuration of %s: %w", service, err)
+		return "", "", fmt.Errorf("reading the configuration of %s: %w", service, err)
 	}
 
 	// The one thing that does not come from the container: the image the
 	// compose file now pins, which is what this whole exercise is for.
 	image, err := compose.RawImage(composeFile, service)
 	if err != nil {
-		return fmt.Errorf("reading the pinned image for %s: %w", service, err)
+		return "", "", fmt.Errorf("reading the pinned image for %s: %w", service, err)
 	}
 
 	var named struct {
 		Name string `json:"Name"`
 	}
 	if err := json.Unmarshal(raw, &named); err != nil {
-		return fmt.Errorf("reading the name of %s: %w", service, err)
+		return "", "", fmt.Errorf("reading the name of %s: %w", service, err)
 	}
 	name := strings.TrimPrefix(named.Name, "/")
+	var ran struct {
+		Image string `json:"Image"`
+	}
+	_ = json.Unmarshal(raw, &ran)
+	oldImage = ran.Image
 
 	// Written before the container is touched, not after a failure: once
 	// stop+remove runs, the old container's exact Mounts/Config are gone for
@@ -360,17 +373,17 @@ func Recreate(composeFile, service string) error {
 	// has to be free. A failure here leaves the old container in place, which
 	// the transaction reports and the next run retries.
 	if _, err := dockerDo(http.MethodPost, "/containers/"+id+"/stop?t=10", nil); err != nil {
-		return fmt.Errorf("stopping %s: %w", service, err)
+		return "", "", fmt.Errorf("stopping %s: %w", service, err)
 	}
 	if _, err := dockerDo(http.MethodDelete, "/containers/"+id, nil); err != nil {
-		return fmt.Errorf("removing %s: %w", service, err)
+		return "", "", fmt.Errorf("removing %s: %w", service, err)
 	}
 
 	created, err := dockerDo(http.MethodPost,
 		"/containers/create?name="+url.QueryEscape(name), createSpec(spec, image))
 	if err != nil {
 		dump := preRecreateDump(service)
-		return fmt.Errorf("creating the replacement for %s: %w"+
+		return "", "", fmt.Errorf("creating the replacement for %s: %w"+
 			" (its configuration just before this was saved to %s inside this container --"+
 			" `docker cp <this container>:%s .` retrieves it before it is gone)",
 			service, err, dump, dump)
@@ -379,7 +392,7 @@ func Recreate(composeFile, service string) error {
 		ID string `json:"Id"`
 	}
 	if err := json.Unmarshal(created, &newc); err != nil || newc.ID == "" {
-		return fmt.Errorf("creating the replacement for %s: %w", service, err)
+		return "", "", fmt.Errorf("creating the replacement for %s: %w", service, err)
 	}
 
 	// Started only if the old one was running.
@@ -395,12 +408,25 @@ func Recreate(composeFile, service string) error {
 	// recreated on the new image, so it comes back on the new version
 	// whenever someone starts it.
 	if !spec.State.Running {
-		return nil
+		return oldImage, imageOf(newc.ID), nil
 	}
 	if _, err := dockerDo(http.MethodPost, "/containers/"+newc.ID+"/start", nil); err != nil {
-		return fmt.Errorf("starting the replacement for %s: %w", service, err)
+		return "", "", fmt.Errorf("starting the replacement for %s: %w", service, err)
 	}
-	return nil
+	return oldImage, imageOf(newc.ID), nil
+}
+
+// imageOf is the image a container runs, by id, or "" if it cannot be read.
+func imageOf(id string) string {
+	raw, err := dockerDo(http.MethodGet, "/containers/"+id+"/json", nil)
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Image string `json:"Image"`
+	}
+	_ = json.Unmarshal(raw, &c)
+	return c.Image
 }
 
 // Pull fetches an image through the daemon.

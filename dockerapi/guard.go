@@ -58,6 +58,9 @@ type Container struct {
 	// Image is the reference it was created from, as written (tag and
 	// digest), not the image id.
 	Image string
+	// ImageID is the image it runs, by id: what is removed once it is no
+	// longer needed.
+	ImageID string
 	// Project is its compose project, from its label.
 	Project string
 	Labels  map[string]string
@@ -86,9 +89,10 @@ func Inspect(service string) (Container, error) {
 
 func parseContainer(raw []byte) (Container, error) {
 	var c struct {
-		ID     string `json:"Id"`
-		Name   string `json:"Name"`
-		Config struct {
+		ID      string `json:"Id"`
+		Name    string `json:"Name"`
+		ImageID string `json:"Image"`
+		Config  struct {
 			Image       string            `json:"Image"`
 			Labels      map[string]string `json:"Labels"`
 			Healthcheck *struct {
@@ -111,6 +115,7 @@ func parseContainer(raw []byte) (Container, error) {
 		ID:      c.ID,
 		Name:    strings.TrimPrefix(c.Name, "/"),
 		Image:   c.Config.Image,
+		ImageID: c.ImageID,
 		Project: c.Config.Labels["com.docker.compose.project"],
 		Labels:  c.Config.Labels,
 		Mounts:  c.Mounts,
@@ -196,6 +201,8 @@ type State struct {
 	// by its restart policy or by anything else.
 	RestartCount int
 	StartedAt    string
+	// ImageID is the image it runs, by id.
+	ImageID string
 }
 
 // ContainerState reads a container's state.
@@ -209,7 +216,8 @@ func ContainerState(id string) (State, error) {
 
 func parseState(raw []byte) (State, error) {
 	var c struct {
-		RestartCount int `json:"RestartCount"`
+		RestartCount int    `json:"RestartCount"`
+		ImageID      string `json:"Image"`
 		State        struct {
 			Running   bool   `json:"Running"`
 			ExitCode  int    `json:"ExitCode"`
@@ -230,6 +238,7 @@ func parseState(raw []byte) (State, error) {
 		ExitCode:     c.State.ExitCode,
 		RestartCount: c.RestartCount,
 		StartedAt:    c.State.StartedAt,
+		ImageID:      c.ImageID,
 	}
 	if h := c.State.Health; h != nil {
 		st.Health = h.Status
@@ -238,6 +247,15 @@ func parseState(raw []byte) (State, error) {
 		}
 	}
 	return st, nil
+}
+
+// RemoveImage removes an image by id, never forced: the daemon refuses one a
+// container still uses, or that carries another tag, which is what keeps an
+// image duva did not put there -- one built locally and run now and then --
+// safe from this.
+func RemoveImage(id string) error {
+	_, err := dockerDo(http.MethodDelete, "/images/"+url.PathEscape(id)+"?force=false", nil)
+	return err
 }
 
 // EnsureImage makes sure the daemon has an image, pulling it if not.

@@ -11,13 +11,13 @@ import (
 // A healthcheck that leaves a field out runs on the daemon's default, so the
 // verification's deadlines are computed from the same numbers.
 func TestAHealthcheckGetsTheDaemonsDefaults(t *testing.T) {
-	c, err := parseContainer([]byte(`{"Id":"abc","Name":"/app","Config":{"Image":"app:1@sha256:x",
+	c, err := parseContainer([]byte(`{"Id":"abc","Name":"/app","Image":"sha256:img","Config":{"Image":"app:1@sha256:x",
 		"Labels":{"com.docker.compose.project":"media"},
 		"Healthcheck":{"Test":["CMD","true"],"StartPeriod":60000000000}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Name != "app" || c.Project != "media" || c.Image != "app:1@sha256:x" {
+	if c.Name != "app" || c.Project != "media" || c.Image != "app:1@sha256:x" || c.ImageID != "sha256:img" {
 		t.Errorf("container = %+v", c)
 	}
 	want := &Healthcheck{Test: []string{"CMD", "true"}, Interval: 30 * time.Second,
@@ -44,12 +44,12 @@ func TestAHealthcheckOfNoneIsNone(t *testing.T) {
 }
 
 func TestStateReadsHealthAndRestarts(t *testing.T) {
-	st, err := parseState([]byte(`{"RestartCount":2,"State":{"Running":true,"StartedAt":"t1",
+	st, err := parseState([]byte(`{"RestartCount":2,"Image":"sha256:new","State":{"Running":true,"StartedAt":"t1",
 		"Health":{"Status":"unhealthy","Log":[{"Output":"old"},{"Output":"  connection refused\n"}]}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := State{Running: true, Health: "unhealthy", HealthOutput: "connection refused", RestartCount: 2, StartedAt: "t1"}
+	want := State{Running: true, Health: "unhealthy", HealthOutput: "connection refused", RestartCount: 2, StartedAt: "t1", ImageID: "sha256:new"}
 	if st != want {
 		t.Errorf("state = %+v, want %+v", st, want)
 	}
