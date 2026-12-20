@@ -446,6 +446,9 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 	// settled by the recreate, so the old image is no longer needed.
 	status, reason := record(req, step, g, push, tmpl, dir, file, out, pinApart)
 	cleanup(step, d, nil, oldImage, newImage)
+	if d.Verify != nil {
+		pruneKept(step, d.Verify, c.Project, req.Service)
+	}
 	return status, reason
 }
 

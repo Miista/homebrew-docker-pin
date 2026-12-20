@@ -2,7 +2,9 @@ package updater
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -266,7 +268,45 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 	newImage := imageRun(v, newID)
 	status, reason = record(req, step, g, push, tmpl, dir, file, out, pinApart)
 	cleanup(step, d, snap, c.ImageID, newImage)
+	pruneKept(step, v, c.Project, req.Service)
 	return status, reason
+}
+
+// pruneKept deletes what is left in a service's snapshot directory once an
+// update of it has succeeded: snapshots kept because a rollback failed. The
+// service is in a known good state again, so they are obsolete.
+//
+// Only that project's and service's directory, by name, whether or not the
+// service still has duva.snapshot.files; never a .partial- one, which is
+// being written or is the startup sweep's. Nothing without a /snapshots
+// mount. Best effort, like the rest of the cleanup.
+func pruneKept(step func(string, ...any), v *Verify, project, service string) {
+	if v == nil || v.SnapshotsBind == nil {
+		return
+	}
+	if bind, err := v.SnapshotsBind(); err != nil || bind == "" {
+		return
+	}
+	if project == "" {
+		project = "_"
+	}
+	dir := filepath.Join(v.Snapshots, project, service)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			step("cleaning up: %s could not be read: %v", dir, err)
+		}
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), partialMark) {
+			continue
+		}
+		step("cleaning up: removing the snapshot %s, kept when an earlier rollback failed", e.Name())
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			step("cleaning up: %s was not removed: %v", e.Name(), err)
+		}
+	}
 }
 
 // imageRun is the image a container runs, by id, or "" if it cannot be read.

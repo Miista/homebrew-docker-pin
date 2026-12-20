@@ -548,6 +548,87 @@ func TestV5AVerifyWindowThatIsNotADurationIsRefused(t *testing.T) {
 	}
 }
 
+// --- snapshots kept by a rollback that failed ----------------------------------
+
+// keep leaves a snapshot under the world's snapshot root, as a failed
+// rollback of service would have, and returns its directory.
+func (w *guardWorld) keep(service, name string) string {
+	w.t.Helper()
+	dir := filepath.Join(w.snapshots, "proj", service, name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, archiveName), []byte("tar"), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+	return dir
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// A successful update of a service puts it in a known good state, so what an
+// earlier failed rollback of it kept is obsolete -- whether or not this
+// update was verified, and whether or not the service still has
+// duva.snapshot.files. A snapshot still being written is the startup
+// sweep's, and another service's is not this update's business.
+func TestV5AKeptSnapshotIsDeletedByTheNextSuccessfulUpdate(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"verified":     {labelSnapshotFiles: "/data"},
+		"not verified": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newGuardWorld(t, labels)
+			kept := w.keep("app", "20261201T100000Z-0123456789ab")
+			partial := w.keep("app", partialMark+"20261219T095900Z")
+			other := w.keep("other", "20261201T100000Z-0123456789ab")
+
+			status, reason, lines := w.run()
+			if status != update.Completed {
+				t.Fatalf("status = %s %q\n%v", status, reason, lines)
+			}
+			if exists(kept) {
+				t.Errorf("the kept snapshot outlived a successful update:\n%v", lines)
+			}
+			if !exists(partial) {
+				t.Error("a snapshot still being written was removed")
+			}
+			if !exists(other) {
+				t.Error("another service's kept snapshot was removed")
+			}
+		})
+	}
+}
+
+// Only success clears it: a rollback is not a known good state of the new
+// version, and what the operator was left to look at stays.
+func TestV5AKeptSnapshotSurvivesARolledBackUpdate(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
+	w.newStates = []dockerapi.State{{Running: true, Health: "unhealthy", StartedAt: "t0"}}
+	kept := w.keep("app", "20261201T100000Z-0123456789ab")
+	if status, reason, _ := w.run(); status != update.RolledBack {
+		t.Fatalf("status = %s %q", status, reason)
+	}
+	if !exists(kept) {
+		t.Error("the kept snapshot was removed by a rolled-back update")
+	}
+}
+
+// Without a /snapshots mount there is nothing duva keeps, so nothing to clear.
+func TestV5NoSnapshotsMountClearsNothing(t *testing.T) {
+	w := newGuardWorld(t, nil)
+	w.bind = ""
+	kept := w.keep("app", "20261201T100000Z-0123456789ab")
+	if status, reason, _ := w.run(); status != update.Completed {
+		t.Fatalf("status = %s %q", status, reason)
+	}
+	if !exists(kept) {
+		t.Error("removed a snapshot with no /snapshots mount")
+	}
+}
+
 // --- leftovers ----------------------------------------------------------------
 
 func TestV5LeftoverPartialSnapshotsAreRemovedAtStart(t *testing.T) {
