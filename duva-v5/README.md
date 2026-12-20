@@ -250,7 +250,8 @@ version left there survives: list a directory (`/data`), not a SQLite file
 beside its `-wal`. Snapshots go to `/snapshots/<project>/<service>/<UTC
 time>-<old digest>/`, with a `manifest.json` that is enough to restore by
 hand, and last one update: deleted once it completes or is rolled back,
-kept only when a rollback itself failed. Not enough room on `/snapshots`
+kept only when a rollback itself failed -- until you remove it, or the next
+update of that service succeeds. Not enough room on `/snapshots`
 (the paths' size plus 10%), no `/snapshots` mount, or the copy failing
 **holds** the update: nothing is changed, you are told once, and it is
 tried again like a deferral.
@@ -265,7 +266,9 @@ supported.
 After every update duva removes the image that no longer runs -- the old
 one, or the new one after a rollback -- by id and never forced, so Docker
 keeps any image another container uses or that has another tag. A failed
-rollback leaves everything for you. Once the old image is gone, going back
+rollback leaves everything for you. A successful update also deletes the
+snapshots a failed rollback of that same service kept, under
+`/snapshots/<project>/<service>/`, since the service is working again. Once the old image is gone, going back
 by hand pulls it again by digest. duva's own container is never verified,
 snapshotted or cleaned up after.
 

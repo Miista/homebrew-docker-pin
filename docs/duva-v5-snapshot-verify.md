@@ -134,10 +134,19 @@ optiplex SSD reached 86% on ~400 stale images (~120 GB, removed by hand
 
 | outcome | commit | cleanup |
 |---|---|---|
-| passed (step 6) | commit the pin | delete the snapshot; remove the **old** image |
+| passed (step 6) | commit the pin | delete the snapshot; remove the **old** image; delete snapshots kept for this service |
 | rolled back (step 7) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again |
 | rollback failed (step 8) | as step 8 | **none**: the snapshot, the old image and the new image all stay for the operator |
-| not verified (no `duva.snapshot.files`) | settled at the successful recreate: commit | remove the old image (there is no snapshot) |
+| not verified (no `duva.snapshot.files`) | settled at the successful recreate: commit | remove the old image; delete snapshots kept for this service |
+
+- **A snapshot kept by a failed rollback is deleted by the next successful
+  update of the same service**, verified or not: the service is in a known
+  good state again, so it is obsolete. Everything under
+  `/snapshots/<project>/<service>/` goes except `.partial-*` (being written,
+  or the startup sweep's). Only that project's and service's directory,
+  never another's; keyed by the directory, so it works after the service
+  dropped `duva.snapshot.files`; nothing without a `/snapshots` mount. Only
+  on success: a rolled-back or failed update deletes nothing older.
 
 - **Best effort.** A cleanup failure is written to the stream and never
   changes the terminal status: the update, or its rollback, has already
@@ -197,7 +206,8 @@ host they were taken on.
   self-update). The helper runs duva's own image, found the same way.
 - **Lifetime: one update.** Deleted by the cleanup when the update completes
   or is rolled back. Kept only when a rollback failed, until the operator
-  removes it. Restic is the long-term backup; these are not.
+  removes it or the next update of that service succeeds. Restic is the
+  long-term backup; these are not.
 
 ## Not in this version
 
@@ -249,6 +259,10 @@ Cleanup, in `updater`:
 - a removal Docker refuses → the status is unchanged
 - a service that is not verified → the old image is removed after the commit
 - old and new image ids equal → nothing is removed
+- a kept snapshot is deleted by the next successful update of that service,
+  verified or not; it survives a rolled-back update; another service's kept
+  snapshot, and a `.partial-` one, are untouched; nothing is deleted without
+  a `/snapshots` mount
 
 UI: none required for v1 (statuses are shown as text); `make test-ui` still
 runs before tagging.
@@ -284,3 +298,7 @@ Choices the code forced, or gaps this note left, decided the smallest way:
   so a restart does not announce it again. Like `deferred`, an unattended
   one is retried with the same backoff and a click is not.
 - The progress lines are on the stream only, not in duva's log.
+- **Kept snapshots are found by directory** (`<project>/<service>`, with
+  `_` for a container with no compose project, as when they are written),
+  and deleted by duva itself, not a helper: the directories and the
+  manifest are duva's, and the archive is a file in them.

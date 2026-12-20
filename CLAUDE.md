@@ -241,9 +241,14 @@ v4's components in one process: `duva serve`. Released as one image,
   removed (the old one after a pass or an unverified update, the new one
   after a rollback; nothing after a failed rollback). By image id, never
   forced, so Docker refuses an image anything else uses or tags; skipped
-  when the ids are equal. Best effort: it never changes the terminal
-  status. Held by `TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome`
-  and `TestV5TheSameImageOldAndNewIsNotRemoved`.
+  when the ids are equal. A successful update, verified or not, also
+  deletes what is left under `/snapshots/<project>/<service>/` (snapshots
+  a failed rollback kept), except `.partial-*`, and only that service's.
+  Best effort: it never changes the terminal status. Held by
+  `TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome`,
+  `TestV5TheSameImageOldAndNewIsNotRemoved`,
+  `TestV5AKeptSnapshotIsDeletedByTheNextSuccessfulUpdate` and
+  `TestV5AKeptSnapshotSurvivesARolledBackUpdate`.
 - An image that declares `VOLUME` broke two things in `dockerapi`, both fixed:
   `containerID` must match `/containers/<id>/`, not any 64-hex string, and
   `createSpec` must not bind what compose already put in `HostConfig.Mounts`.
