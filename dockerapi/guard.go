@@ -409,19 +409,3 @@ func mountSource(mounts []Mount, dest string) string {
 	}
 	return ""
 }
-
-// Binds is how a helper mounts what a container mounted, where it mounted it:
-// by name for a volume, by host path for a bind. For a container that is gone,
-// which VolumesFrom cannot name.
-func Binds(mounts []Mount) []string {
-	var out []string
-	for _, m := range mounts {
-		switch {
-		case m.Type == "volume" && m.Name != "":
-			out = append(out, m.Name+":"+m.Destination)
-		case m.Type == "bind" && m.Source != "":
-			out = append(out, m.Source+":"+m.Destination)
-		}
-	}
-	return out
-}

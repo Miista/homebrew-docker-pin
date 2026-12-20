@@ -78,17 +78,11 @@ func TestDemuxKeepsTheStreamsApart(t *testing.T) {
 	}
 }
 
-// A container that is gone cannot be named in VolumesFrom, so a restore
-// mounts what it had by name and path.
-func TestBindsRemountWhatAContainerHad(t *testing.T) {
-	got := Binds([]Mount{
-		{Type: "volume", Name: "relay-data", Source: "/var/lib/docker/volumes/relay-data/_data", Destination: "/data"},
-		{Type: "bind", Source: "/srv/app/config", Destination: "/config"},
-		{Type: "tmpfs", Destination: "/tmp"},
-	})
-	want := []string{"relay-data:/data", "/srv/app/config:/config"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("binds = %v, want %v", got, want)
+// A helper binds duva's /snapshots the way duva has it: a named volume by
+// its name, a bind by its host path.
+func TestTheSnapshotsMountIsBoundAsDuvaHasIt(t *testing.T) {
+	if got := mountSource([]Mount{{Type: "volume", Name: "duva-snapshots", Source: "/var/lib/docker/volumes/duva-snapshots/_data", Destination: "/snapshots"}}, "/snapshots"); got != "duva-snapshots" {
+		t.Errorf("source = %q, want the volume's name", got)
 	}
 	if got := mountSource([]Mount{{Type: "bind", Source: "/srv/snapshots", Destination: "/snapshots"}}, "/snapshots"); got != "/srv/snapshots" {
 		t.Errorf("source = %q", got)
