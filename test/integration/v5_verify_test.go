@@ -145,3 +145,130 @@ func TestV5AReleaseThatStaysHealthyIsCommittedAndLeavesNoSnapshot(t *testing.T) 
 		t.Errorf("announced:\n  %v", got)
 	}
 }
+
+// keptSnapshots is what a failed rollback, an interrupted run and another
+// service left in the snapshot directory, seeded rather than caused: what
+// the cleanup holds is what it does with them, not how they came to be.
+type keptSnapshots struct {
+	kept, other string
+	// stale is a .partial- there before duva started, which its startup
+	// sweep removes; partial is one that appears while it runs, which the
+	// cleanup after an update must leave alone.
+	stale, partial string
+}
+
+// seedSnapshot lays one snapshot out under the scenario's /snapshots, the
+// way duva writes them: a manifest and an archive in
+// <project>/<service>/<name>/.
+func (s *Scenario) seedSnapshot(service, name string) string {
+	s.t.Helper()
+	dir := filepath.Join(s.Dir, "snapshots", projectName, service, name)
+	s.writeFile(filepath.Join(dir, "manifest.json"), `{"service":"`+service+`"}`+"\n")
+	s.writeFile(filepath.Join(dir, "files.tar.gz"), "not really a tar\n")
+	return dir
+}
+
+// startSeeded is Start with the snapshot directory seeded around duva
+// coming up: what a failed rollback of app kept, another service's, and an
+// interrupted one before it starts; another .partial- once it is up and has
+// swept, and before it is asked to check.
+func (s *Scenario) startSeeded() keptSnapshots {
+	s.t.Helper()
+	k := keptSnapshots{
+		kept:  s.seedSnapshot("app", "20261201T100000Z-0123456789ab"),
+		other: s.seedSnapshot("other", "20261201T100000Z-0123456789ab"),
+		stale: s.seedSnapshot("app", ".partial-20261218T095900Z"),
+	}
+	s.composeUp("duva")
+	s.WaitForLine("duva", "serving on")
+	k.partial = s.seedSnapshot("app", ".partial-20261219T095900Z")
+	s.askForCheck("duva")
+	s.waitFor("a check by duva", 60*time.Second,
+		func() bool { return s.checksDone("duva") > 0 },
+		func() string { return s.Logs("duva") })
+	s.settled("duva")
+	return k
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// finished is the service's finished snapshots: what is under its directory
+// but a .partial- one.
+func finished(serviceDir string) []string {
+	entries, _ := os.ReadDir(serviceDir)
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".partial-") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+// A successful update puts the service in a known good state, so the
+// snapshot an earlier failed rollback of it kept is deleted -- and only
+// that: a snapshot still being written and another service's are left, and
+// this update's own snapshot is gone too. A .partial- left from before duva
+// started is its startup sweep's, and is gone as well.
+func TestV5ASuccessfulUpdateDeletesTheSnapshotAFailedRollbackKept(t *testing.T) {
+	s := upVerify(t, "migrate")
+	k := s.startSeeded()
+
+	s.waitFor("the update to be committed", 2*time.Minute,
+		func() bool { return strings.Contains(s.Log(), "pin app to 1.0.1") },
+		func() string { return s.Logs("duva") })
+	s.settled("duva")
+
+	if got := s.RunningImage("guarded-app"); !strings.Contains(got, "1.0.1") {
+		t.Errorf("running %q, want 1.0.1", got)
+	}
+	if dirExists(k.kept) {
+		t.Errorf("the kept snapshot %s outlived a successful update", k.kept)
+	}
+	if !dirExists(k.partial) {
+		t.Errorf("the snapshot being written, %s, was removed", k.partial)
+	}
+	if !dirExists(k.other) {
+		t.Errorf("another service's snapshot, %s, was removed", k.other)
+	}
+	if dirExists(k.stale) {
+		t.Errorf("%s, interrupted before duva started, outlived its startup sweep", k.stale)
+	}
+	if left := finished(filepath.Dir(k.kept)); len(left) != 0 {
+		t.Errorf("app still has snapshots: %v", left)
+	}
+}
+
+// The converse: a rolled-back update is not a known good state of the new
+// version, so what the earlier failed rollback kept stays.
+func TestV5ARolledBackUpdateLeavesTheSnapshotAFailedRollbackKept(t *testing.T) {
+	s := upVerify(t, "unhealthy migrate")
+	k := s.startSeeded()
+	s.waitForNotice("rolled back", 2*time.Minute)
+	s.settled("duva")
+
+	if !dirExists(k.kept) {
+		t.Errorf("the kept snapshot %s was removed by a rolled-back update", k.kept)
+	}
+	if left := finished(filepath.Dir(k.kept)); len(left) != 1 {
+		t.Errorf("app has snapshots %v, want only the kept one: this update's own is cleaned up", left)
+	}
+}
+
+// waitForNotice waits for a notification containing want.
+func (s *Scenario) waitForNotice(want string, within time.Duration) {
+	s.t.Helper()
+	s.waitFor("a notification saying "+want, within,
+		func() bool {
+			for _, n := range s.Notifications() {
+				if strings.Contains(n, want) {
+					return true
+				}
+			}
+			return false
+		},
+		func() string { return s.Logs("duva") })
+}
