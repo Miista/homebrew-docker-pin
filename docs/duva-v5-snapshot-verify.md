@@ -251,6 +251,12 @@ Integration (`-tags integration`, local registry and daemon):
 - a release whose healthcheck fails is rolled back, and the restored file has
   the old content while the new version's extra file is gone
 - the same with a passing healthcheck completes and leaves no snapshot
+- with a kept snapshot of the service seeded (a `<UTC>-<digest12>`
+  directory with a manifest and an archive), a passing update deletes it,
+  leaves another service's and a `.partial-` that appeared while duva ran,
+  and leaves no snapshot of its own; a `.partial-` seeded before duva
+  started is gone by its startup sweep
+- the same seeded snapshot survives an update that is rolled back
 
 Cleanup, in `updater`:
 - passed → the old image is removed
