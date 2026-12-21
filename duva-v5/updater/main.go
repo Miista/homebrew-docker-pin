@@ -145,6 +145,8 @@ func serviceDocker(blocked func(image, digest string) (string, bool)) Docker {
 	d.Blocked = blocked
 	d.Replace = dockerapi.RecreateImages
 	d.RemoveImage = dockerapi.RemoveImage
+	d.RepoImages = dockerapi.RepoImages
+	d.UsedImages = dockerapi.UsedImages
 	v := realVerify
 	d.Verify = &v
 	return d

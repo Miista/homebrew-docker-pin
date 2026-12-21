@@ -62,6 +62,11 @@ type Docker struct {
 	Replace func(composeFile, service string) (oldImage, newImage string, err error)
 	// RemoveImage removes an image by id, unforced. Nil removes nothing.
 	RemoveImage func(id string) error
+	// RepoImages lists the ids of a repository's local images, and
+	// UsedImages the ids of the images any container uses, for the sweep
+	// after a successful update. Either nil sweeps nothing.
+	RepoImages func(repo string) ([]string, error)
+	UsedImages func() (map[string]bool, error)
 	// Verify is what verifying an update and undoing it needs (guard.go).
 	// Nil verifies nothing.
 	Verify *Verify
@@ -443,9 +448,10 @@ func transaction(req update.Request, step func(string, ...any), d Docker, g Git,
 	// From here the update is true whatever else happens: the container is
 	// running the new image, and the rest is record-keeping -- the commit,
 	// then the cleanup after it. With no verification the outcome was
-	// settled by the recreate, so the old image is no longer needed.
+	// settled by the recreate, so the repository's older images are swept,
+	// keeping this one and the one it replaced.
 	status, reason := record(req, step, g, push, tmpl, dir, file, out, pinApart)
-	cleanup(step, d, nil, oldImage, newImage)
+	settle(step, d, nil, req.Image, oldImage, newImage)
 	if d.Verify != nil {
 		pruneKept(step, d.Verify, c.Project, req.Service)
 	}

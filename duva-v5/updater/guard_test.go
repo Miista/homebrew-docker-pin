@@ -37,6 +37,10 @@ type guardWorld struct {
 	imageOf       map[string]string // container id -> image ref
 	polls         map[string]int
 	removedImages []string
+	// images is the local images by repository, and used the ids any
+	// container uses, for the sweep after a successful update.
+	images map[string][]string
+	used   map[string]bool
 
 	measureErr, archiveErr, restoreErr, removeImageErr error
 	// duringVerify runs at the first poll of the replacement, when the
@@ -68,6 +72,8 @@ func newGuardWorld(t *testing.T, labels map[string]string) *guardWorld {
 		newImageID: newImageID,
 		imageOf:    map[string]string{},
 		polls:      map[string]int{},
+		images:     map[string][]string{"example.com/app": {oldImageID, newImageID}},
+		used:       map[string]bool{newImageID: true},
 	}
 	if labels == nil {
 		labels = map[string]string{}
@@ -93,6 +99,8 @@ func (w *guardWorld) docker() Docker {
 		w.removedImages = append(w.removedImages, id)
 		return nil
 	}
+	d.RepoImages = func(repo string) ([]string, error) { return w.images[repo], nil }
+	d.UsedImages = func() (map[string]bool, error) { return w.used, nil }
 	d.Replace = func(file, service string) (string, string, error) {
 		w.recreated = append(w.recreated, service)
 		return oldImageID, w.newImageID, w.recreateErr
@@ -191,7 +199,8 @@ func fileBytes(t *testing.T, path string) string {
 
 // A service without a healthcheck is applied exactly as it always was: the
 // same steps, the same one-call recreate, nothing verified or snapshotted.
-// The cleanup after it is the only new thing.
+// With nothing of its repository but the two images it keeps, the cleanup
+// after it says nothing either.
 func TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore(t *testing.T) {
 	w := newGuardWorld(t, nil)
 	w.c.Health = nil
@@ -199,8 +208,7 @@ func TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore(t *testing.T) {
 	if status != update.Completed || reason != "" {
 		t.Fatalf("status = %s %q\n%v", status, reason, lines)
 	}
-	want := []string{"pulling new image", "pinning image", "recreating", "committing",
-		"cleaning up: removing the image that no longer runs"}
+	want := []string{"pulling new image", "pinning image", "recreating", "committing"}
 	if strings.Join(lines, "|") != strings.Join(want, "|") {
 		t.Errorf("steps = %v, want %v", lines, want)
 	}
@@ -212,36 +220,69 @@ func TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore(t *testing.T) {
 	}
 }
 
-// Its outcome was settled by the recreate, so once committed the image it
-// ran is no longer needed.
-func TestV5AServiceWithoutAHealthcheckLosesItsOldImageAfterTheCommit(t *testing.T) {
-	w := newGuardWorld(t, nil)
-	w.c.Health = nil
-	w.run()
-	if len(w.committed) != 1 {
-		t.Fatalf("committed %v", w.committed)
+// --- the sweep after a successful update --------------------------------------
+
+const olderImageID = "sha256:olderimg"
+
+// A successful update keeps the image that runs now and the one it
+// replaced, for a quick rollback by hand, and removes the repository's
+// other images nothing uses -- verified or not.
+func TestV5ASuccessfulUpdateKeepsTheCurrentAndPreviousImagesAndSweepsOlderOnes(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"verified":     {labelSnapshotFiles: "/data"},
+		"not verified": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newGuardWorld(t, labels)
+			w.images["example.com/app"] = []string{olderImageID, oldImageID, newImageID}
+			if status, reason, lines := w.run(); status != update.Completed {
+				t.Fatalf("status = %s %q\n%v", status, reason, lines)
+			}
+			if len(w.removedImages) != 1 || w.removedImages[0] != olderImageID {
+				t.Errorf("removed %v, want only the older image: current and previous are kept", w.removedImages)
+			}
+		})
 	}
-	if len(w.removedImages) != 1 || w.removedImages[0] != oldImageID {
-		t.Errorf("removed %v, want the old image", w.removedImages)
+}
+
+// An image of the repository that a container uses -- stopped ones count --
+// is not even tried.
+func TestV5AnImageAStoppedContainerUsesIsNotSwept(t *testing.T) {
+	w := newGuardWorld(t, nil)
+	w.images["example.com/app"] = []string{olderImageID, oldImageID, newImageID}
+	w.used[olderImageID] = true
+	w.run()
+	if w.called("remove image " + olderImageID) {
+		t.Errorf("tried to remove an image a container uses: %v", w.calls)
+	}
+}
+
+// The sweep is the updated service's repository and no other.
+func TestV5AnotherRepositorysImagesAreNeverSwept(t *testing.T) {
+	w := newGuardWorld(t, nil)
+	w.images["example.com/other"] = []string{"sha256:otherimg"}
+	w.run()
+	if len(w.removedImages) != 0 {
+		t.Errorf("removed %v, want nothing: no image of example.com/app is unused", w.removedImages)
 	}
 }
 
 // duva's own container is replaced by the self-update helper, which applies
 // with realDocker: it must carry nothing that verifies, snapshots or cleans up.
 func TestV5DuvasOwnContainerIsNeverVerifiedOrCleanedUpAfter(t *testing.T) {
-	if realDocker.Verify != nil || realDocker.RemoveImage != nil || realDocker.Replace != nil {
+	if realDocker.Verify != nil || realDocker.RemoveImage != nil || realDocker.Replace != nil || realDocker.RepoImages != nil {
 		t.Error("realDocker verifies or cleans up, so a self-update would too")
 	}
 	d := serviceDocker(nil)
-	if d.Verify == nil || d.RemoveImage == nil || d.Replace == nil {
+	if d.Verify == nil || d.RemoveImage == nil || d.Replace == nil || d.RepoImages == nil || d.UsedImages == nil {
 		t.Error("an ordinary service is not verified or cleaned up after")
 	}
 }
 
 // --- passing ----------------------------------------------------------------
 
-// Healthy for the whole window: committed, the snapshot gone, the old image
-// removed. Before the verdict the snapshot was whole, renamed from partial,
+// Healthy for the whole window: committed, the snapshot gone, the previous
+// image kept. Before the verdict the snapshot was whole, renamed from partial,
 // with a manifest a person could restore from.
 func TestV5AHealthyWindowCompletesAndCommits(t *testing.T) {
 	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data", labelVerifyWindow: "1m"})
@@ -283,8 +324,8 @@ func TestV5AHealthyWindowCompletesAndCommits(t *testing.T) {
 	if left := w.snapshotsLeft(); len(left) != 0 {
 		t.Errorf("the snapshot outlived the update: %v", left)
 	}
-	if len(w.removedImages) != 1 || w.removedImages[0] != oldImageID {
-		t.Errorf("removed %v, want the old image", w.removedImages)
+	if len(w.removedImages) != 0 {
+		t.Errorf("removed %v, want the previous image kept", w.removedImages)
 	}
 	if !containsLine(lines, "verifying: healthy for 1m of 1m") {
 		t.Errorf("the stream does not say how long it was healthy:\n%v", lines)
@@ -296,23 +337,26 @@ func TestV5AHealthyWindowCompletesAndCommits(t *testing.T) {
 	}
 }
 
-// A digest move can land on the very image that runs; removing it would
-// remove what runs, and the daemon would refuse anyway.
+// A digest move can land on the very image that runs: there is then one
+// image to keep, and the sweep still clears the rest.
 func TestV5TheSameImageOldAndNewIsNotRemoved(t *testing.T) {
 	w := newGuardWorld(t, nil)
 	w.newImageID = oldImageID
+	w.used = map[string]bool{oldImageID: true}
+	w.images["example.com/app"] = []string{olderImageID, oldImageID}
 	if status, reason, lines := w.run(); status != update.Completed {
 		t.Fatalf("status = %s %q\n%v", status, reason, lines)
 	}
-	if len(w.removedImages) != 0 || w.called("remove image "+oldImageID) {
-		t.Errorf("removed %v, want nothing", w.calls)
+	if w.called("remove image "+oldImageID) || len(w.removedImages) != 1 || w.removedImages[0] != olderImageID {
+		t.Errorf("calls = %v, want only the older image removed", w.calls)
 	}
 }
 
-// Docker refusing to remove an image -- another container uses it, another
-// tag points at it -- is said and changes nothing about the outcome.
+// Docker refusing to remove an image -- another tag points at it, say -- is
+// said and changes nothing about the outcome.
 func TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome(t *testing.T) {
 	w := newGuardWorld(t, nil)
+	w.images["example.com/app"] = []string{olderImageID, oldImageID, newImageID}
 	w.removeImageErr = errors.New("conflict: unable to delete (image is being used by stopped container)")
 	status, reason, lines := w.run()
 	if status != update.Completed || reason != "" {
@@ -327,9 +371,11 @@ func TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome(t *testing.T) {
 
 // Unhealthy: the replacement goes, the snapshot is restored onto the old
 // mounts, the old image runs again from the old configuration, the pin is
-// put back byte for byte, nothing is committed, and the new image is removed.
+// put back byte for byte, nothing is committed, and the new image is removed
+// -- and nothing else of the repository: a rollback does not sweep.
 func TestV5AnUnhealthyReplacementIsRolledBack(t *testing.T) {
 	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
+	w.images["example.com/app"] = []string{olderImageID, oldImageID, newImageID}
 	w.newStates = []dockerapi.State{{Running: true, Health: "starting", StartedAt: "t0"},
 		{Running: true, Health: "unhealthy", StartedAt: "t0", HealthOutput: "curl: (7) Failed to connect\n"}}
 	before := fileBytes(t, w.file)
@@ -355,7 +401,7 @@ func TestV5AnUnhealthyReplacementIsRolledBack(t *testing.T) {
 		t.Errorf("the snapshot outlived the rollback: %v", left)
 	}
 	if len(w.removedImages) != 1 || w.removedImages[0] != newImageID {
-		t.Errorf("removed %v, want the new image", w.removedImages)
+		t.Errorf("removed %v, want the new image and nothing older", w.removedImages)
 	}
 }
 

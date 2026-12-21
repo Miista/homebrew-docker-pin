@@ -267,7 +267,7 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 	// Passed: the new version is what runs. Commit, then clean up after it.
 	newImage := imageRun(v, newID)
 	status, reason = record(req, step, g, push, tmpl, dir, file, out, pinApart)
-	cleanup(step, d, snap, c.ImageID, newImage)
+	settle(step, d, snap, req.Image, c.ImageID, newImage)
 	pruneKept(step, v, c.Project, req.Service)
 	return status, reason
 }
@@ -318,9 +318,64 @@ func imageRun(v *Verify, id string) string {
 	return st.ImageID
 }
 
-// cleanup removes what the host no longer needs, once it is settled which
-// version runs: the snapshot, whose lifetime was this update, and the image
-// that no longer runs (gone; kept is the one that does).
+// settle is the cleanup after a successful update: the snapshot goes, and
+// the repository's images are swept, keeping the one that runs now and the
+// one it replaced, for a quick rollback by hand.
+func settle(step func(string, ...any), d Docker, snap *snapshot, repo, previous, current string) {
+	if snap != nil {
+		if err := snap.remove(); err != nil {
+			step("cleaning up: the snapshot could not be removed: %v", err)
+		}
+	}
+	sweep(step, d, repo, previous, current)
+}
+
+// sweep removes the local images of one repository that are neither kept
+// nor used by any container, running or stopped. It runs only after a
+// successful update of a service following that repository, so whatever
+// built up of it before is cleared the first time one is updated; there is
+// no periodic sweep.
+//
+// Unused means unused by any container, so another service following the
+// same repository keeps the image it runs -- but not the previous one it
+// kept, and an image of the repository pulled by hand and not yet run goes
+// too. By id and never forced, so the daemon still refuses one it has a
+// reason to keep (another tag on it); that is said and left. Nothing is
+// swept without the previous image's id: it is the one the sweep must not
+// take.
+func sweep(step func(string, ...any), d Docker, repo, previous, current string) {
+	if d.RepoImages == nil || d.UsedImages == nil || d.RemoveImage == nil {
+		return
+	}
+	if previous == "" {
+		step("cleaning up: the previous image's id is not known, so no images of %s are removed", repo)
+		return
+	}
+	ids, err := d.RepoImages(repo)
+	if err != nil {
+		step("cleaning up: the images of %s could not be listed: %v", repo, err)
+		return
+	}
+	used, err := d.UsedImages()
+	if err != nil {
+		step("cleaning up: the images containers use could not be listed, so none of %s are removed: %v", repo, err)
+		return
+	}
+	for _, id := range ids {
+		if id == previous || id == current || used[id] {
+			continue
+		}
+		step("cleaning up: removing %s, an older image of %s", displayOf(id), repo)
+		if err := d.RemoveImage(id); err != nil {
+			step("cleaning up: %s was not removed: %v", displayOf(id), err)
+		}
+	}
+}
+
+// cleanup removes what the host no longer needs after a rollback: the
+// snapshot, whose lifetime was this update, and the image that no longer
+// runs (gone; kept is the one that does). No sweep: a rolled-back update
+// changed nothing worth tidying after.
 //
 // Best effort. The update, or its rollback, has already happened, so a
 // failure here is said on the stream and changes nothing about how it ended.
