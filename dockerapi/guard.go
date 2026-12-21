@@ -282,11 +282,10 @@ type imageSummary struct {
 }
 
 func imagesOf(repo string, images []imageSummary) []string {
-	repo = hubRepo(repo)
 	var out []string
 	for _, img := range images {
 		for _, ref := range append(append([]string{}, img.RepoTags...), img.RepoDigests...) {
-			if name, _ := splitRef(ref); hubRepo(name) == repo {
+			if name, _ := splitRef(ref); SameRepository(name, repo) {
 				out = append(out, img.ID)
 				break
 			}
@@ -294,6 +293,11 @@ func imagesOf(repo string, images []imageSummary) []string {
 	}
 	return out
 }
+
+// SameRepository reports whether two repository names, with no tag or
+// digest, name one repository: equal once a Docker Hub name is written the
+// way the daemon lists it (see hubRepo).
+func SameRepository(a, b string) bool { return hubRepo(a) == hubRepo(b) }
 
 // hubRepo writes a Docker Hub repository the one way the daemon lists it:
 // without docker.io/, index.docker.io/ or registry-1.docker.io/ in front,
