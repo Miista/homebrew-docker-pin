@@ -118,10 +118,14 @@ func TestV5AReleaseThatFailsItsHealthcheckIsRolledBack(t *testing.T) {
 }
 
 // The same release with a passing healthcheck completes: committed, the new
-// version runs on the data it migrated, no snapshot is left, and the old image
-// is removed.
+// version runs on the data it migrated, no snapshot is left, and the previous
+// image is kept for a rollback by hand -- while an older image of the same
+// repository, which nothing uses, is swept.
 func TestV5AReleaseThatStaysHealthyIsCommittedAndLeavesNoSnapshot(t *testing.T) {
 	s := upVerify(t, "migrate")
+	// Older than anything the service runs, and outside duva.include, so
+	// it is never a candidate: only an image the host still holds.
+	s.Push("guarded-app", "0.9.0")
 	s.Start()
 
 	s.waitFor("the update to be committed", 2*time.Minute,
@@ -138,8 +142,11 @@ func TestV5AReleaseThatStaysHealthyIsCommittedAndLeavesNoSnapshot(t *testing.T) 
 	if left := s.snapshotsLeft(); len(left) != 0 {
 		t.Errorf("snapshots left: %v", left)
 	}
-	if imageExists(registryHost + "/guarded-app:1.0.0") {
-		t.Error("the old image is still here")
+	if !imageExists(registryHost + "/guarded-app:1.0.0") {
+		t.Error("the previous image was removed; it is kept for a rollback by hand")
+	}
+	if imageExists(registryHost + "/guarded-app:0.9.0") {
+		t.Error("the older, unused image of the repository was not swept")
 	}
 	if got := s.Notifications(); len(got) != 0 {
 		t.Errorf("announced:\n  %v", got)
