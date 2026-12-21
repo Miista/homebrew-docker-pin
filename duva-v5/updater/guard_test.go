@@ -99,7 +99,17 @@ func (w *guardWorld) docker() Docker {
 		w.removedImages = append(w.removedImages, id)
 		return nil
 	}
-	d.RepoImages = func(repo string) ([]string, error) { return w.images[repo], nil }
+	// Keyed by the name the daemon lists a repository under, and matched the
+	// way dockerapi.RepoImages matches it.
+	d.RepoImages = func(repo string) ([]string, error) {
+		var ids []string
+		for listed, of := range w.images {
+			if dockerapi.SameRepository(listed, repo) {
+				ids = append(ids, of...)
+			}
+		}
+		return ids, nil
+	}
 	d.UsedImages = func() (map[string]bool, error) { return w.used, nil }
 	d.Replace = func(file, service string) (string, string, error) {
 		w.recreated = append(w.recreated, service)
@@ -242,6 +252,31 @@ func TestV5ASuccessfulUpdateKeepsTheCurrentAndPreviousImagesAndSweepsOlderOnes(t
 				t.Errorf("removed %v, want only the older image: current and previous are kept", w.removedImages)
 			}
 		})
+	}
+}
+
+// A Hub image written in full in the compose file, as the happier relay's
+// is, is swept all the same: the daemon lists it without docker.io/.
+func TestV5AHubImageWrittenInFullIsSweptAllTheSame(t *testing.T) {
+	w := newGuardWorld(t, nil)
+	const pinned = `
+services:
+  app:
+    image: docker.io/happierdev/relay-server:1.0.0@sha256:olddigest
+    container_name: the-app
+`
+	if err := os.WriteFile(w.file, []byte(pinned), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.images = map[string][]string{"happierdev/relay-server": {olderImageID, oldImageID, newImageID}}
+	req := versionRequest()
+	req.Image = "docker.io/happierdev/relay-server"
+	step, lines := steps()
+	if status, reason := transaction(req, step, w.docker(), w.git(), false, ""); status != update.Completed {
+		t.Fatalf("status = %s %q\n%v", status, reason, *lines)
+	}
+	if len(w.removedImages) != 1 || w.removedImages[0] != olderImageID {
+		t.Errorf("removed %v, want the older image of happierdev/relay-server", w.removedImages)
 	}
 }
 
