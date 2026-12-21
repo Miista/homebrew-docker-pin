@@ -277,6 +277,10 @@ Cleanup, in `updater`:
   an older unused image of the same repository is removed
 - an image of the repository a stopped container uses is not removed
 - an image of another repository is never touched
+- a Hub image written `docker.io/...` in compose is swept like one written
+  as the daemon lists it (and, in `dockerapi`, the normalization table:
+  `docker.io/`, `index.docker.io/`, `registry-1.docker.io/`, `library/`,
+  other registries and `host:port` unchanged, a digest-only image found)
 - old and new image ids equal → that one image is kept, the sweep still runs
 - rolled back → only the new image is removed, no sweep
 - rollback failed → both images and the snapshot remain
@@ -323,10 +327,17 @@ Choices the code forced, or gaps this note left, decided the smallest way:
 - **The sweep matches a repository by every tag and digest an image
   carries**, listed by duva rather than through the daemon's `reference`
   filter, so an image known only by digest (what pulling a pinned
-  reference leaves) is found as surely as a tagged one. The compose file's
-  image name is compared as written, so `nginx` matches `nginx:1.27`, not
-  `docker.io/library/nginx:1.27` (the daemon lists Hub images by their
-  short names, so this is the ordinary case).
+  reference leaves) is found as surely as a tagged one.
+- **A Docker Hub repository is one repository however it is written.**
+  Both sides are normalized before they are compared: a leading
+  `docker.io/`, `index.docker.io/` or `registry-1.docker.io/` is dropped,
+  and so is `library/` for an official image. So `docker.io/library/nginx`,
+  `library/nginx` and `nginx` match, and the happier relay, written
+  `docker.io/happierdev/relay-server` in compose and listed as
+  `happierdev/relay-server` by the daemon, is swept. Any other registry
+  (`ghcr.io`, `lscr.io`, `registry.guldmund.dk`, `localhost:5000`) is
+  compared exactly as written; the daemon lists those with their host.
+  Nothing broader: no prefix or substring is a match.
 - **Kept snapshots are found by directory** (`<project>/<service>`, with
   `_` for a container with no compose project, as when they are written),
   and deleted by duva itself, not a helper: the directories and the
