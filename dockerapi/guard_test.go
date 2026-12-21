@@ -78,6 +78,24 @@ func TestDemuxKeepsTheStreamsApart(t *testing.T) {
 	}
 }
 
+// A repository's images are found by tag or by digest alone, and a
+// repository that only shares a prefix, or sits on another registry, is
+// not the same one.
+func TestARepositorysImagesAreFoundByTagOrDigest(t *testing.T) {
+	got := imagesOf("localhost:5555/app", []imageSummary{
+		{ID: "tagged", RepoTags: []string{"localhost:5555/app:1.0.0"}},
+		{ID: "digest-only", RepoDigests: []string{"localhost:5555/app@sha256:abc"}},
+		{ID: "two-tags", RepoTags: []string{"localhost:5555/app:1.0.1", "localhost:5555/app:latest"}},
+		{ID: "prefix", RepoTags: []string{"localhost:5555/app-db:1.0.0"}},
+		{ID: "elsewhere", RepoTags: []string{"ghcr.io/x/app:1.0.0"}},
+		{ID: "untagged"},
+	})
+	want := []string{"tagged", "digest-only", "two-tags"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("images = %v, want %v", got, want)
+	}
+}
+
 // A helper binds duva's /snapshots the way duva has it: a named volume by
 // its name, a bind by its host path.
 func TestTheSnapshotsMountIsBoundAsDuvaHasIt(t *testing.T) {

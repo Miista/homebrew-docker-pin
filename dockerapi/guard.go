@@ -256,6 +256,64 @@ func RemoveImage(id string) error {
 	return err
 }
 
+// RepoImages lists the ids of the local images of a repository (a name with
+// no tag or digest, as compose writes it), by any of their tags or digests.
+//
+// Matched here rather than with the daemon's reference filter, so an image
+// known only by digest -- what pulling a pinned reference leaves -- is
+// found as surely as a tagged one.
+func RepoImages(repo string) ([]string, error) {
+	raw, err := dockerDo(http.MethodGet, "/images/json", nil)
+	if err != nil {
+		return nil, err
+	}
+	var images []imageSummary
+	if err := json.Unmarshal(raw, &images); err != nil {
+		return nil, fmt.Errorf("listing images: %w", err)
+	}
+	return imagesOf(repo, images), nil
+}
+
+// imageSummary is one image as the daemon lists them.
+type imageSummary struct {
+	ID          string   `json:"Id"`
+	RepoTags    []string `json:"RepoTags"`
+	RepoDigests []string `json:"RepoDigests"`
+}
+
+func imagesOf(repo string, images []imageSummary) []string {
+	var out []string
+	for _, img := range images {
+		for _, ref := range append(append([]string{}, img.RepoTags...), img.RepoDigests...) {
+			if name, _ := splitRef(ref); name == repo {
+				out = append(out, img.ID)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// UsedImages is the ids of the images any container runs or would run,
+// stopped ones included.
+func UsedImages() (map[string]bool, error) {
+	raw, err := dockerDo(http.MethodGet, "/containers/json?all=1", nil)
+	if err != nil {
+		return nil, err
+	}
+	var containers []struct {
+		ImageID string `json:"ImageID"`
+	}
+	if err := json.Unmarshal(raw, &containers); err != nil {
+		return nil, fmt.Errorf("listing containers: %w", err)
+	}
+	used := map[string]bool{}
+	for _, c := range containers {
+		used[c.ImageID] = true
+	}
+	return used, nil
+}
+
 // EnsureImage makes sure the daemon has an image, pulling it if not.
 func EnsureImage(ref string) error {
 	if _, err := dockerDo(http.MethodGet, "/images/"+url.PathEscape(ref)+"/json", nil); err == nil {
