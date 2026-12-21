@@ -282,16 +282,40 @@ type imageSummary struct {
 }
 
 func imagesOf(repo string, images []imageSummary) []string {
+	repo = hubRepo(repo)
 	var out []string
 	for _, img := range images {
 		for _, ref := range append(append([]string{}, img.RepoTags...), img.RepoDigests...) {
-			if name, _ := splitRef(ref); name == repo {
+			if name, _ := splitRef(ref); hubRepo(name) == repo {
 				out = append(out, img.ID)
 				break
 			}
 		}
 	}
 	return out
+}
+
+// hubRepo writes a Docker Hub repository the one way the daemon lists it:
+// without docker.io/, index.docker.io/ or registry-1.docker.io/ in front,
+// and without library/ for an official image. So docker.io/library/nginx,
+// library/nginx and nginx are one repository, and
+// docker.io/happierdev/relay-server is happierdev/relay-server -- which is
+// how a compose file and `docker images` can write the same image.
+//
+// A repository on any other registry is left exactly as written: the
+// daemon lists those with their host. Nothing broader -- no prefix or
+// substring -- is a match.
+func hubRepo(name string) string {
+	for _, hub := range []string{"docker.io/", "index.docker.io/", "registry-1.docker.io/"} {
+		if rest, ok := strings.CutPrefix(name, hub); ok {
+			name = rest
+			break
+		}
+	}
+	if first, _, ok := strings.Cut(name, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		return name
+	}
+	return strings.TrimPrefix(name, "library/")
 }
 
 // UsedImages is the ids of the images any container runs or would run,

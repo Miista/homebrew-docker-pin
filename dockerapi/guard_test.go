@@ -96,6 +96,49 @@ func TestARepositorysImagesAreFoundByTagOrDigest(t *testing.T) {
 	}
 }
 
+// A Docker Hub repository has several spellings, and the compose file and
+// the daemon need not use the same one: docker.io/happierdev/relay-server in
+// compose is listed as happierdev/relay-server. Every other registry is
+// written with its host, the same on both sides, and left as it is.
+func TestADockerHubRepositoryIsOneRepositoryHoweverItIsWritten(t *testing.T) {
+	for in, want := range map[string]string{
+		"docker.io/happierdev/relay-server":            "happierdev/relay-server",
+		"index.docker.io/happierdev/relay-server":      "happierdev/relay-server",
+		"registry-1.docker.io/happierdev/relay-server": "happierdev/relay-server",
+		"happierdev/relay-server":                      "happierdev/relay-server",
+		"docker.io/library/nginx":                      "nginx",
+		"library/nginx":                                "nginx",
+		"nginx":                                        "nginx",
+		"ghcr.io/miista/duva":                          "ghcr.io/miista/duva",
+		"lscr.io/linuxserver/sonarr":                   "lscr.io/linuxserver/sonarr",
+		"registry.guldmund.dk/reaparr":                 "registry.guldmund.dk/reaparr",
+		"localhost:5000/app":                           "localhost:5000/app",
+		"localhost/library/app":                        "localhost/library/app",
+	} {
+		if got := hubRepo(in); got != want {
+			t.Errorf("hubRepo(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The sweep finds a Hub image the compose file writes in full, by tag or by
+// digest alone, and nothing that only shares a prefix with it.
+func TestAHubRepositoryWrittenInFullFindsItsImages(t *testing.T) {
+	images := []imageSummary{
+		{ID: "tagged", RepoTags: []string{"happierdev/relay-server:1.4.0"}},
+		{ID: "digest-only", RepoDigests: []string{"happierdev/relay-server@sha256:abc"}},
+		{ID: "prefix", RepoTags: []string{"happierdev/relay-server-ui:1.0.0"}},
+		{ID: "official", RepoTags: []string{"nginx:1.27"}},
+		{ID: "elsewhere", RepoTags: []string{"ghcr.io/happierdev/relay-server:1.4.0"}},
+	}
+	if got, want := imagesOf("docker.io/happierdev/relay-server", images), []string{"tagged", "digest-only"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("images = %v, want %v", got, want)
+	}
+	if got, want := imagesOf("docker.io/library/nginx", images), []string{"official"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("images = %v, want %v", got, want)
+	}
+}
+
 // A helper binds duva's /snapshots the way duva has it: a named volume by
 // its name, a bind by its host path.
 func TestTheSnapshotsMountIsBoundAsDuvaHasIt(t *testing.T) {
