@@ -134,10 +134,27 @@ optiplex SSD reached 86% on ~400 stale images (~120 GB, removed by hand
 
 | outcome | commit | cleanup |
 |---|---|---|
-| passed (step 6) | commit the pin | delete the snapshot; remove the **old** image; delete snapshots kept for this service |
-| rolled back (step 7) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again |
-| rollback failed (step 8) | as step 8 | **none**: the snapshot, the old image and the new image all stay for the operator |
-| not verified (no `duva.snapshot.files`) | settled at the successful recreate: commit | remove the old image; delete snapshots kept for this service |
+| passed (step 6) | commit the pin | delete the snapshot; **keep** the current and the previous image, **sweep** the repository's other unused images; delete snapshots kept for this service |
+| rolled back (step 7) | old pin written back, nothing committed | delete the snapshot; remove the **new** image: it no longer runs, and its release is blocked, so it is not pulled again. No sweep |
+| rollback failed (step 8) | as step 8 | **none**: the snapshot, the old image and the new image all stay for the operator. No sweep |
+| not verified (no `duva.snapshot.files`) | settled at the successful recreate: commit | keep the current and the previous image, sweep the rest; delete snapshots kept for this service |
+
+- **After a successful update, two images of the service's repository are
+  kept and the rest swept.** Kept: the image the new container runs, and
+  the one the old container ran (its id from the inspect the recreate
+  already does), for a fast rollback by hand. Swept: every other local
+  image of the same repository (the service's image name without tag or
+  digest, matched by any tag or digest the image carries) that no
+  container uses, running or stopped -- those are not even tried. When the
+  old and new ids are equal there is one image to keep, and the sweep still
+  runs. Without the previous image's id nothing is swept.
+- **The sweep runs only right after a successful update, for that one
+  repository.** There is no nightly or periodic sweep: what built up of a
+  repository is cleared the first time one of its services is updated.
+- **Two known catches.** (a) A repository two services follow: updating X
+  sweeps the previous image Y kept, since nothing runs it; Y's current
+  image is in use and safe. (b) An image of the repository pulled by hand
+  and not yet run is removed too.
 
 - **A snapshot kept by a failed rollback is deleted by the next successful
   update of the same service**, verified or not: the service is in a known
@@ -153,16 +170,11 @@ optiplex SSD reached 86% on ~400 stale images (~120 GB, removed by hand
   happened.
 - **By image id, never forced** (`DELETE /images/{id}?force=false`), so
   Docker itself refuses an image another container uses or that carries
-  another tag. That keeps images duva did not put there safe, such as one
-  built locally and run on demand. duva removes only the image of the
-  service it just updated, by the id that service's container ran: the old
-  id from the inspect the recreate already does, the new one read from the
-  replacement before a rollback removes it.
-- **Nothing is removed when the old and new ids are equal**: a digest move
-  can resolve to the same image on this architecture.
+  another tag (an id with several tags of the repository is refused, and
+  said on the stream). Only images of the repository of the service just
+  updated are ever removed; after a rollback, only its new image, read from
+  the replacement before it is removed.
 - duva's own self-update is left out, like verification and snapshots.
-- After a passed update the old image is gone from the host, so a later
-  rollback by hand pulls it again by digest.
 
 ## The contract
 
@@ -250,7 +262,9 @@ Gate:
 Integration (`-tags integration`, local registry and daemon):
 - a release whose healthcheck fails is rolled back, and the restored file has
   the old content while the new version's extra file is gone
-- the same with a passing healthcheck completes and leaves no snapshot
+- the same with a passing healthcheck completes and leaves no snapshot; the
+  previous image is still there, and an older image of the repository,
+  seeded and unused, is gone
 - with a kept snapshot of the service seeded (a `<UTC>-<digest12>`
   directory with a manifest and an archive), a passing update deletes it,
   leaves another service's and a `.partial-` that appeared while duva ran,
@@ -259,12 +273,14 @@ Integration (`-tags integration`, local registry and daemon):
 - the same seeded snapshot survives an update that is rolled back
 
 Cleanup, in `updater`:
-- passed → the old image is removed
-- rolled back → the new image is removed
+- success, verified or not → the current and previous images are kept and
+  an older unused image of the same repository is removed
+- an image of the repository a stopped container uses is not removed
+- an image of another repository is never touched
+- old and new image ids equal → that one image is kept, the sweep still runs
+- rolled back → only the new image is removed, no sweep
 - rollback failed → both images and the snapshot remain
 - a removal Docker refuses → the status is unchanged
-- a service that is not verified → the old image is removed after the commit
-- old and new image ids equal → nothing is removed
 - a kept snapshot is deleted by the next successful update of that service,
   verified or not; it survives a rolled-back update; another service's kept
   snapshot, and a `.partial-` one, are untouched; nothing is deleted without
@@ -304,6 +320,13 @@ Choices the code forced, or gaps this note left, decided the smallest way:
   so a restart does not announce it again. Like `deferred`, an unattended
   one is retried with the same backoff and a click is not.
 - The progress lines are on the stream only, not in duva's log.
+- **The sweep matches a repository by every tag and digest an image
+  carries**, listed by duva rather than through the daemon's `reference`
+  filter, so an image known only by digest (what pulling a pinned
+  reference leaves) is found as surely as a tagged one. The compose file's
+  image name is compared as written, so `nginx` matches `nginx:1.27`, not
+  `docker.io/library/nginx:1.27` (the daemon lists Hub images by their
+  short names, so this is the ordinary case).
 - **Kept snapshots are found by directory** (`<project>/<service>`, with
   `_` for a container with no compose project, as when they are written),
   and deleted by duva itself, not a helper: the directories and the

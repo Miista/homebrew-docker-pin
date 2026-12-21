@@ -263,14 +263,24 @@ labels (`duva.snapshot.take`, `duva.snapshot.restore`, `duva.snapshot.image`,
 `duva.snapshot.cmd`, `duva.restore.cmd`): only `duva.snapshot.files` is
 supported.
 
-After every update duva removes the image that no longer runs -- the old
-one, or the new one after a rollback -- by id and never forced, so Docker
-keeps any image another container uses or that has another tag. A failed
-rollback leaves everything for you. A successful update also deletes the
-snapshots a failed rollback of that same service kept, under
-`/snapshots/<project>/<service>/`, since the service is working again. Once the old image is gone, going back
-by hand pulls it again by digest. duva's own container is never verified,
-snapshotted or cleaned up after.
+After a successful update -- verified or not -- duva keeps two images of
+the service's repository, the one it runs now and the one it replaced (for
+going back by hand), and removes every other local image of that
+repository that no container uses, running or stopped. Only right after an
+update, only that repository: there is no periodic sweep, so what built up
+of a repository goes the first time one of its services is updated. Two
+things to know: if two services follow the same repository, updating one
+removes the previous image the other kept (its current one is in use and
+safe); and an image of the repository you pulled by hand and have not run
+yet is removed too. Images are removed by id and never forced, so Docker
+still refuses one with another tag on it; that is said on the stream. A
+successful update also deletes the snapshots a failed rollback of that
+same service kept, under `/snapshots/<project>/<service>/`, since the
+service is working again.
+
+After a rollback duva removes only the new image, whose release is now
+blocked. A failed rollback leaves everything for you. duva's own container
+is never verified, snapshotted or cleaned up after.
 
 ### Deferring a release
 

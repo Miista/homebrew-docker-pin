@@ -237,16 +237,21 @@ v4's components in one process: `duva serve`. Released as one image,
   `TestV5AReleaseThatFailsItsHealthcheckIsRolledBack`. See
   `docs/duva-v5-snapshot-verify.md`.
 - **Cleanup is its own phase after the commit**, once it is settled which
-  version runs: the snapshot is deleted and the image that no longer runs
-  removed (the old one after a pass or an unverified update, the new one
-  after a rollback; nothing after a failed rollback). By image id, never
-  forced, so Docker refuses an image anything else uses or tags; skipped
-  when the ids are equal. A successful update, verified or not, also
-  deletes what is left under `/snapshots/<project>/<service>/` (snapshots
-  a failed rollback kept), except `.partial-*`, and only that service's.
+  version runs. After a successful update, verified or not: the snapshot is
+  deleted, the current and the previous image of the service's repository
+  are kept, and every other local image of that repository no container
+  uses (running or stopped) is swept; so is what is left under
+  `/snapshots/<project>/<service>/` (snapshots a failed rollback kept),
+  except `.partial-*`. After a rollback only the new image goes, no sweep;
+  after a failed rollback nothing. The sweep runs only then, for that one
+  repository; there is no periodic sweep. Known catches: a repository two
+  services follow loses the other's kept previous image, and an image of
+  it pulled by hand and not yet run goes too. By image id, never forced.
   Best effort: it never changes the terminal status. Held by
+  `TestV5ASuccessfulUpdateKeepsTheCurrentAndPreviousImagesAndSweepsOlderOnes`,
+  `TestV5AnImageAStoppedContainerUsesIsNotSwept`,
+  `TestV5AnotherRepositorysImagesAreNeverSwept`,
   `TestV5AnImageDockerWillNotRemoveDoesNotChangeTheOutcome`,
-  `TestV5TheSameImageOldAndNewIsNotRemoved`,
   `TestV5AKeptSnapshotIsDeletedByTheNextSuccessfulUpdate` and
   `TestV5AKeptSnapshotSurvivesARolledBackUpdate`.
 - An image that declares `VOLUME` broke two things in `dockerapi`, both fixed:
