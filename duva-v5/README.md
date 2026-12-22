@@ -245,6 +245,13 @@ labels:
    committed. The release is then **blocked** (by `duva`, with the reason)
    and you are notified.
 
+Every step of an update -- the snapshot taken, the verdict and what the
+healthcheck said, each rollback step, the cleanup -- is written to duva's
+log as well as to the update's progress on the page, each line starting
+with the service's name, so `docker logs duva` tells what happened
+afterwards. The "healthy for 2m of 5m" progress lines are logged only at
+`log_level: debug`.
+
 Putting the files back empties each listed path first, so nothing the new
 version left there survives: list a directory (`/data`), not a SQLite file
 beside its `-wal`. Snapshots go to `/snapshots/<project>/<service>/<UTC

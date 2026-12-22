@@ -106,7 +106,8 @@ New steps marked **(new)**. Unchanged steps keep today's behaviour.
    `healthy` for the window. It fails on `unhealthy`, on a stop, or on a
    restart (`RestartCount` or `StartedAt` changing) -- whatever caused it,
    autoheal included: a container that did not run continuously did not
-   pass. Progress goes to the stream ("verifying: healthy for 2m of 5m").
+   pass. Progress goes to the stream ("verifying: healthy for 2m of 5m"),
+   and the verdict to the stream and duva's log.
 6. Passed: **commit** the pin (moved here from before verify). Status
    `completed`.
 7. Failed: **roll back**:
@@ -323,7 +324,16 @@ Choices the code forced, or gaps this note left, decided the smallest way:
 - **`held` is announced once per entry** by a `held` event in its history,
   so a restart does not announce it again. Like `deferred`, an unattended
   one is retried with the same backoff and a click is not.
-- The progress lines are on the stream only, not in duva's log.
+- **Every step of an apply goes to duva's log as well as the stream**, at
+  info, prefixed with the service as duva's other lines are and with a
+  `service` field: the snapshot taken (where, and its size), verifying
+  started, passed or failed (with what the healthcheck last said), each
+  rollback step, and the cleanup (snapshot deleted, the previous image
+  kept, each image swept or refused, kept snapshots deleted). So `docker
+  logs duva` tells what an update did, not only how it ended. Progress
+  ticks ("verifying: healthy for 2m of 5m") are at debug. A step carries
+  only what the stream already shows a person: image references, paths,
+  healthcheck output.
 - **The sweep matches a repository by every tag and digest an image
   carries**, listed by duva rather than through the daemon's `reference`
   filter, so an image known only by digest (what pulling a pinned
