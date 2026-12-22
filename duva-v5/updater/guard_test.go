@@ -1,13 +1,18 @@
 package updater
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
 
 	"github.com/Miista/homebrew-docker-pin/dockerapi"
 	"github.com/Miista/homebrew-docker-pin/duva-v5/internal/update"
@@ -210,7 +215,7 @@ func fileBytes(t *testing.T, path string) string {
 // A service without a healthcheck is applied exactly as it always was: the
 // same steps, the same one-call recreate, nothing verified or snapshotted.
 // With nothing of its repository but the two images it keeps, the cleanup
-// after it says nothing either.
+// after it only says which previous image it kept.
 func TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore(t *testing.T) {
 	w := newGuardWorld(t, nil)
 	w.c.Health = nil
@@ -218,7 +223,8 @@ func TestV5AServiceWithoutAHealthcheckIsAppliedAsBefore(t *testing.T) {
 	if status != update.Completed || reason != "" {
 		t.Fatalf("status = %s %q\n%v", status, reason, lines)
 	}
-	want := []string{"pulling new image", "pinning image", "recreating", "committing"}
+	want := []string{"pulling new image", "pinning image", "recreating", "committing",
+		"cleaning up: keeping sha256:oldimg, the previous image, for a rollback by hand"}
 	if strings.Join(lines, "|") != strings.Join(want, "|") {
 		t.Errorf("steps = %v, want %v", lines, want)
 	}
@@ -362,7 +368,7 @@ func TestV5AHealthyWindowCompletesAndCommits(t *testing.T) {
 	if len(w.removedImages) != 0 {
 		t.Errorf("removed %v, want the previous image kept", w.removedImages)
 	}
-	if !containsLine(lines, "verifying: healthy for 1m of 1m") {
+	if !containsLine(lines, "verifying: passed, healthy for 1m") {
 		t.Errorf("the stream does not say how long it was healthy:\n%v", lines)
 	}
 	// The files were copied between the stop and the remove.
@@ -626,6 +632,80 @@ func TestV5AVerifyWindowThatIsNotADurationIsRefused(t *testing.T) {
 	status, reason, _ := w.run()
 	if status != update.Failed || !strings.Contains(reason, "not a Go duration") {
 		t.Errorf("status = %s %q, want refused by name", status, reason)
+	}
+}
+
+// --- the log ------------------------------------------------------------------
+
+// lockedBuffer is a log an apply writes to from its own goroutine.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// applyLogged runs the world's transaction through a Server, the way duva
+// does, with its log at info, and returns what it logged.
+func (w *guardWorld) applyLogged() string {
+	w.t.Helper()
+	var log lockedBuffer
+	s := &Server{Version: "test", Log: zerolog.New(&log).Level(zerolog.InfoLevel),
+		Apply: func(req update.Request, step func(string, ...any)) (update.Status, string) {
+			return transaction(req, step, w.docker(), w.git(), false, "")
+		}}
+	acc, err := s.Start(versionRequest())
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if _, _, err := s.Local().Watch(context.Background(), acc.Stream, nil); err != nil {
+		w.t.Fatal(err)
+	}
+	// The outcome line follows the terminal one.
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline) && !strings.Contains(log.String(), "app: rolled_back"); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return log.String()
+}
+
+// `docker logs duva` says what an update did, not only how it ended: every
+// step goes to the log as well as the stream, prefixed with the service. A
+// rolled-back apply logs its snapshot, the failed verdict with what the
+// healthcheck said, each rollback step and the cleanup; progress ticks are
+// below info.
+func TestV5ARolledBackApplyLogsWhatItDid(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"})
+	w.newStates = []dockerapi.State{healthy(), healthy(),
+		{Running: true, Health: "unhealthy", StartedAt: "t0", HealthOutput: "curl: (7) Failed to connect"}}
+	log := w.applyLogged()
+	for _, want := range []string{
+		`"service":"app"`,
+		"app: snapshot taken: /srv/snapshots/proj/app/",
+		"app: verifying: waiting up to",
+		"app: verification failed: it is unhealthy; the healthcheck said: curl: (7) Failed to connect",
+		"app: rolling back",
+		"app: restoring /data",
+		"app: starting the previous version",
+		"app: rolled back to",
+		"app: cleaning up: snapshot /srv/snapshots/proj/app/",
+		"app: cleaning up: removing sha256:newimg",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the log does not say %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "verifying: healthy for") {
+		t.Errorf("a progress tick was logged at info:\n%s", log)
 	}
 }
 

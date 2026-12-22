@@ -166,6 +166,15 @@ func (s *snapshot) finish(v *Verify, c dockerapi.Container, p *plan) error {
 	return nil
 }
 
+// size is the archive's size on disk, or 0 if it cannot be read.
+func (s *snapshot) size() int64 {
+	info, err := os.Stat(filepath.Join(s.dir(), archiveName))
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
 // restoreFiles puts the archive back over the mounts of the container id:
 // the previous version, created and not yet started.
 func (s *snapshot) restoreFiles(v *Verify, id string, p *plan) error {

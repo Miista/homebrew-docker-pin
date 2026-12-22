@@ -246,6 +246,7 @@ func guarded(req update.Request, step func(string, ...any), d Docker, g Git, pus
 		return putBack(step, v, file, req, c, out, update.Held,
 			fmt.Sprintf("the snapshot of %s could not be taken, so nothing was changed: %v", req.Service, err))
 	}
+	step("snapshot taken: %s (%s)", snap.hostPath(), humanBytes(uint64(snap.size())))
 
 	if err := v.Remove(c.ID); err != nil {
 		snap.remove()
@@ -322,12 +323,21 @@ func imageRun(v *Verify, id string) string {
 // the repository's images are swept, keeping the one that runs now and the
 // one it replaced, for a quick rollback by hand.
 func settle(step func(string, ...any), d Docker, snap *snapshot, repo, previous, current string) {
-	if snap != nil {
-		if err := snap.remove(); err != nil {
-			step("cleaning up: the snapshot could not be removed: %v", err)
-		}
-	}
+	removeSnapshot(step, snap)
 	sweep(step, d, repo, previous, current)
+}
+
+// removeSnapshot deletes this update's snapshot, and says so. Nil does
+// nothing.
+func removeSnapshot(step func(string, ...any), snap *snapshot) {
+	if snap == nil {
+		return
+	}
+	if err := snap.remove(); err != nil {
+		step("cleaning up: the snapshot could not be removed: %v", err)
+		return
+	}
+	step("cleaning up: snapshot %s deleted", snap.hostPath())
 }
 
 // sweep removes the local images of one repository that are neither kept
@@ -361,6 +371,9 @@ func sweep(step func(string, ...any), d Docker, repo, previous, current string) 
 		step("cleaning up: the images containers use could not be listed, so none of %s are removed: %v", repo, err)
 		return
 	}
+	if previous != current {
+		step("cleaning up: keeping %s, the previous image, for a rollback by hand", displayOf(previous))
+	}
 	for _, id := range ids {
 		if id == previous || id == current || used[id] {
 			continue
@@ -384,15 +397,11 @@ func sweep(step func(string, ...any), d Docker, repo, previous, current string) 
 // duva did not put there safe. Nothing is removed when the two ids are the
 // same: a digest move can resolve to the same image on this architecture.
 func cleanup(step func(string, ...any), d Docker, snap *snapshot, gone, kept string) {
-	if snap != nil {
-		if err := snap.remove(); err != nil {
-			step("cleaning up: the snapshot could not be removed: %v", err)
-		}
-	}
+	removeSnapshot(step, snap)
 	if d.RemoveImage == nil || gone == "" || gone == kept {
 		return
 	}
-	step("cleaning up: removing the image that no longer runs")
+	step("cleaning up: removing %s, the image that no longer runs", displayOf(gone))
 	if err := d.RemoveImage(gone); err != nil {
 		step("cleaning up: %s was not removed: %v", displayOf(gone), err)
 	}
@@ -504,7 +513,7 @@ func watch(step func(string, ...any), v *Verify, id string, h dockerapi.Healthch
 			up := now.Sub(since)
 			if up >= window {
 				if window > 0 {
-					step("verifying: healthy for %s of %s", short(window), short(window))
+					step("verifying: passed, healthy for %s", short(window))
 				}
 				return "", true
 			}

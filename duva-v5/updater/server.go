@@ -3,6 +3,7 @@ package updater
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -221,7 +222,7 @@ func (s *Server) run(req update.Request, st *stream, do work) {
 	}()
 
 	s.logf("%s: applying %s -> %s", req.Service, req.From, req.To)
-	status, reason := do(req, st.write)
+	status, reason := do(req, s.stepper(req.Service, st))
 
 	// The terminal line is the last thing on the stream, always: a queue
 	// reading it is how the work is known to have ended, and an updater that
@@ -245,6 +246,34 @@ func (s *Server) run(req update.Request, st *stream, do work) {
 		s.logf("%s: completed", req.Service)
 	}
 }
+
+// stepper writes each step to the stream and to duva's log, prefixed with
+// the service as every line about it is, so `docker logs` tells what an
+// update did -- the snapshot, the verdict, a rollback, the cleanup -- and
+// not only how it ended. The stream is for whoever watches; the log is what
+// is left afterwards.
+//
+// Progress ticks ("verifying: healthy for 2m of 5m") are debug: they say
+// nothing the verdict after them does not. A step carries what the
+// transaction already shows a person -- image references, paths, the
+// healthcheck's output -- and no credential.
+func (s *Server) stepper(service string, st *stream) func(string, ...any) {
+	return func(format string, args ...any) {
+		line := format
+		if len(args) > 0 {
+			line = fmt.Sprintf(format, args...)
+		}
+		st.write("%s", line)
+		ev := s.Log.Info()
+		if isTick(line) {
+			ev = s.Log.Debug()
+		}
+		ev.Str("service", service).Msgf("%s: %s", service, line)
+	}
+}
+
+// isTick is a step that only reports progress.
+func isTick(line string) bool { return strings.HasPrefix(line, "verifying: healthy for ") }
 
 // serveStream relays one stream to one watcher, from its start, until it ends
 // or the watcher leaves.
