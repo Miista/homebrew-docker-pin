@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // repoRoot is the checkout this test runs from. Fixtures are read from it and
@@ -501,22 +503,67 @@ func (s *Scenario) stateDirs() []string {
 	if err != nil {
 		return []string{"data"}
 	}
-	var dirs []string
-	seen := map[string]bool{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
-		src, dest, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(dest) != "/data" {
-			continue
-		}
-		src = strings.TrimPrefix(strings.TrimSpace(src), "./")
-		if src != "" && !seen[src] {
-			seen[src] = true
-			dirs = append(dirs, src)
-		}
-	}
+	dirs := dataBinds(raw)
 	if len(dirs) == 0 {
 		return []string{"data"}
+	}
+	return dirs
+}
+
+// dataBinds is the host directories a compose file binds to /data, relative
+// to the project, in the order its services name them.
+//
+// Parsed, not read line by line: a line-by-line reading took any `x: /data`
+// for a bind, so a label (`duva.snapshot.files: /data`) and a named volume
+// (`guarded-data:/data`) each became an empty directory in the testbed. Only
+// a service's `volumes:` entries count, in short or long syntax, and only a
+// bind: a source that is a path (starting with `.` or `/`), not a volume's
+// name.
+func dataBinds(raw []byte) []string {
+	var file struct {
+		Services yaml.Node `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &file); err != nil || file.Services.Kind != yaml.MappingNode {
+		return nil
+	}
+	var dirs []string
+	seen := map[string]bool{}
+	add := func(source, target string) {
+		if target != "/data" || !(strings.HasPrefix(source, ".") || strings.HasPrefix(source, "/")) {
+			return
+		}
+		dir := strings.TrimPrefix(source, "./")
+		if dir != "" && !seen[dir] {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	// Services in file order: a mapping node's content alternates key, value.
+	for i := 1; i < len(file.Services.Content); i += 2 {
+		var service struct {
+			Volumes []yaml.Node `yaml:"volumes"`
+		}
+		if file.Services.Content[i].Decode(&service) != nil {
+			continue
+		}
+		for _, v := range service.Volumes {
+			switch v.Kind {
+			case yaml.ScalarNode: // source:target[:mode]
+				parts := strings.Split(v.Value, ":")
+				if len(parts) >= 2 {
+					add(parts[0], parts[1])
+				}
+			case yaml.MappingNode: // type, source, target
+				var long struct {
+					Type   string `yaml:"type"`
+					Source string `yaml:"source"`
+					Target string `yaml:"target"`
+				}
+				if v.Decode(&long) == nil && (long.Type == "" || long.Type == "bind") {
+					add(long.Source, long.Target)
+				}
+			}
+		}
 	}
 	return dirs
 }
