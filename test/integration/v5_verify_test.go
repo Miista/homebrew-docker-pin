@@ -142,6 +142,15 @@ func TestV5AReleaseThatStaysHealthyIsCommittedAndLeavesNoSnapshot(t *testing.T) 
 	if left := s.snapshotsLeft(); len(left) != 0 {
 		t.Errorf("snapshots left: %v", left)
 	}
+	// That it was verified, not only applied: duva's log says so, step by
+	// step.
+	logs := s.Logs("duva")
+	for _, want := range []string{"app: snapshot taken: ", "app: verifying: waiting up to",
+		"app: verifying: passed, healthy for 5s", "app: cleaning up: snapshot "} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("duva's log does not say %q:\n%s", want, logs)
+		}
+	}
 	if !imageExists(registryHost + "/guarded-app:1.0.0") {
 		t.Error("the previous image was removed; it is kept for a rollback by hand")
 	}
