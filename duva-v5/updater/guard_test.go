@@ -483,6 +483,55 @@ func TestV5AVerifyWindowWithoutASnapshotIsRefused(t *testing.T) {
 	}
 }
 
+// --- the verify window --------------------------------------------------------
+
+// Without duva.verify.window, a replacement must stay healthy for its own
+// healthcheck's interval × retries once it first is -- how long Docker takes
+// to call a failing one unhealthy -- and the stream and log say so.
+func TestV5TheDefaultWindowIsTheHealthchecksIntervalTimesRetries(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data"}) // 10s × 3
+	began := w.now
+	status, reason, lines := w.run()
+	if status != update.Completed {
+		t.Fatalf("status = %s %q\n%v", status, reason, lines)
+	}
+	if !containsLine(lines, "verifying: waiting up to 1m30s for it to be healthy, then 30s of staying healthy") ||
+		!containsLine(lines, "verifying: passed, healthy for 30s") {
+		t.Errorf("the window is not 10s × 3:\n%v", lines)
+	}
+	if waited := w.now.Sub(began); waited != 30*time.Second {
+		t.Errorf("watched for %s, want 30s", waited)
+	}
+}
+
+// A healthcheck that leaves interval and retries out runs on Docker's
+// defaults, 30s and 3 (filled in by dockerapi.Inspect), so its window is 90s.
+func TestV5TheDefaultWindowUsesDockersDefaultsWhenTheHealthcheckLeavesThemOut(t *testing.T) {
+	c := dockerapi.Container{Name: "relay", Labels: map[string]string{labelSnapshotFiles: "/data"},
+		Health: &dockerapi.Healthcheck{Test: []string{"CMD", "true"}, Interval: 30 * time.Second,
+			Timeout: 30 * time.Second, Retries: 3},
+		Mounts: []dockerapi.Mount{{Type: "volume", Name: "relay-data", Destination: "/data"}}}
+	p, err := planFor(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.window != 90*time.Second {
+		t.Errorf("window = %s, want 30s × 3 = 90s", p.window)
+	}
+}
+
+// duva.verify.window is the override, as it always was.
+func TestV5AVerifyWindowLabelOverridesTheDefault(t *testing.T) {
+	w := newGuardWorld(t, map[string]string{labelSnapshotFiles: "/data", labelVerifyWindow: "2m"})
+	status, reason, lines := w.run()
+	if status != update.Completed {
+		t.Fatalf("status = %s %q\n%v", status, reason, lines)
+	}
+	if !containsLine(lines, "then 2m of staying healthy") || !containsLine(lines, "verifying: passed, healthy for 2m") {
+		t.Errorf("the label did not set the window:\n%v", lines)
+	}
+}
+
 // A restart fails it whatever caused it: healthy before and after is not a
 // container that ran the whole time.
 func TestV5ARestartInsideTheWindowFailsIt(t *testing.T) {

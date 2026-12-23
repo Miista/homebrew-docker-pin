@@ -38,9 +38,16 @@ var unsupportedLabels = []string{
 	"duva.snapshot.cmd", "duva.restore.cmd",
 }
 
-// defaultVerifyWindow is how long a replacement must stay healthy when its
-// service does not say.
-const defaultVerifyWindow = 5 * time.Minute
+// defaultVerifyWindow is how long a replacement must stay healthy, once it
+// first is, when its service does not say: its healthcheck's interval ×
+// retries, which is how long Docker takes to call a failing container
+// unhealthy. What is asked is that it becomes healthy and does not then
+// fail or restart; watching longer proves no more. With Docker's defaults
+// (30s, 3) that is 90s. The values are the effective ones, Docker's
+// defaults filled in where the healthcheck leaves them out.
+func defaultVerifyWindow(h dockerapi.Healthcheck) time.Duration {
+	return h.Interval * time.Duration(h.Retries)
+}
 
 // reachGrace is added to what the healthcheck itself needs to first report:
 // start_period + interval × retries is when the daemon would call it
@@ -150,7 +157,7 @@ func planFor(c dockerapi.Container) (*plan, error) {
 			"add a healthcheck or remove %s", c.Name, labelSnapshotFiles, labelSnapshotFiles)
 	}
 
-	p := &plan{health: *c.Health, window: defaultVerifyWindow}
+	p := &plan{health: *c.Health, window: defaultVerifyWindow(*c.Health)}
 	if raw := strings.TrimSpace(l[labelVerifyWindow]); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d <= 0 {
