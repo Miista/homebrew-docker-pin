@@ -44,13 +44,13 @@ happier-relay:
     start_period: 60s
   labels:
     duva.snapshot.files: /data                        # container paths, comma-separated
-    duva.verify.window: 5m                            # optional, default 5m
+    duva.verify.window: 2m          # optional; default interval × retries, here 30s × 3 = 90s
 ```
 
 | label | means |
 |---|---|
 | `duva.snapshot.files` | container paths to copy while the container is stopped; turns verification and rollback on |
-| `duva.verify.window` | how long the updated container must stay healthy (Go duration) |
+| `duva.verify.window` | how long the updated container must stay healthy once it is (Go duration); default its healthcheck's `interval` × `retries` |
 
 **A service is verified if and only if it has `duva.snapshot.files`**, and
 then it must have a healthcheck. A healthcheck alone changes nothing: most
@@ -103,10 +103,13 @@ New steps marked **(new)**. Unchanged steps keep today's behaviour.
       not only in the `/tmp` dump.
 5. **(new) Verify.** Poll the new container's `State`: it must reach
    `healthy` within `start_period` + `interval` × `retries` + 1m, then stay
-   `healthy` for the window. It fails on `unhealthy`, on a stop, or on a
+   `healthy` for the window: `duva.verify.window`, or by default the
+   healthcheck's own `interval` × `retries` (Docker's 30s and 3 where it
+   leaves them out, so 90s) -- how long Docker takes to call a failing
+   container unhealthy. It fails on `unhealthy`, on a stop, or on a
    restart (`RestartCount` or `StartedAt` changing) -- whatever caused it,
    autoheal included: a container that did not run continuously did not
-   pass. Progress goes to the stream ("verifying: healthy for 2m of 5m"),
+   pass. Progress goes to the stream ("verifying: healthy for 30s of 90s"),
    and the verdict to the stream and duva's log.
 6. Passed: **commit** the pin (moved here from before verify). Status
    `completed`.
@@ -248,6 +251,8 @@ Unit, against the `Docker` fake in `updater`:
   completed right after the recreate, no waiting, no rollback on a later
   unhealthy status
 - a healthy window completes and commits; the snapshot is gone
+- the default window is the healthcheck's interval × retries (Docker's
+  defaults when it leaves them out), and `duva.verify.window` overrides it
 - unhealthy → `rolled_back`, the old image recreated, the files put back
   before it starts, the pin restored, no commit
 - a restart inside the window fails it, healthy before and after
@@ -324,6 +329,13 @@ Choices the code forced, or gaps this note left, decided the smallest way:
 - **`held` is announced once per entry** by a `held` event in its history,
   so a restart does not announce it again. Like `deferred`, an unattended
   one is retried with the same backoff and a click is not.
+- **The default window is the healthcheck's `interval` × `retries`**
+  (changed after duva 5.10.0, where it was 5m). What verification asks is
+  that the container becomes healthy and does not then fail or restart;
+  Docker calls a failing container unhealthy after `interval` × `retries`,
+  so watching longer proves nothing more and holds the apply lock. The
+  effective values are used, Docker's defaults (30s, 3) filled in where the
+  healthcheck leaves them out. `duva.verify.window` still overrides it.
 - **Every step of an apply goes to duva's log as well as the stream**, at
   info, prefixed with the service as duva's other lines are and with a
   `service` field: the snapshot taken (where, and its size), verifying
@@ -331,7 +343,7 @@ Choices the code forced, or gaps this note left, decided the smallest way:
   rollback step, and the cleanup (snapshot deleted, the previous image
   kept, each image swept or refused, kept snapshots deleted). So `docker
   logs duva` tells what an update did, not only how it ended. Progress
-  ticks ("verifying: healthy for 2m of 5m") are at debug. A step carries
+  ticks ("verifying: healthy for 30s of 90s") are at debug. A step carries
   only what the stream already shows a person: image references, paths,
   healthcheck output.
 - **The sweep matches a repository by every tag and digest an image

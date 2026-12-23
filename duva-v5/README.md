@@ -229,7 +229,7 @@ healthcheck:
   test: ["CMD", "curl", "-fsS", "http://localhost:3005/health"]
 labels:
   duva.snapshot.files: /data          # container paths, comma-separated, each under a mount
-  duva.verify.window: 5m              # optional, default 5m
+  duva.verify.window: 2m              # optional; default the healthcheck's interval × retries
 ```
 
 1. While the old container is stopped, the listed paths are copied into
@@ -237,8 +237,11 @@ labels:
    so owners and modes are kept).
 2. The new version starts, and must report healthy within its
    healthcheck's `start_period + interval × retries` and a minute more,
-   then stay healthy, without stopping or restarting, for
-   `duva.verify.window`. Only then is the pin committed.
+   then stay healthy, without stopping or restarting, for the verify
+   window. Only then is the pin committed. The window is by default the
+   healthcheck's own `interval × retries` -- how long Docker takes to call
+   a failing container unhealthy; with Docker's defaults (30s, 3) that is
+   90s -- and `duva.verify.window` sets it explicitly.
 3. If it fails, duva rolls it back: the new container goes, the old one is
    recreated from its saved configuration on its old image, the files are
    put back before it starts, the old pin is written back and nothing is
@@ -249,7 +252,7 @@ Every step of an update -- the snapshot taken, the verdict and what the
 healthcheck said, each rollback step, the cleanup -- is written to duva's
 log as well as to the update's progress on the page, each line starting
 with the service's name, so `docker logs duva` tells what happened
-afterwards. The "healthy for 2m of 5m" progress lines are logged only at
+afterwards. The "healthy for 30s of 90s" progress lines are logged only at
 `log_level: debug`.
 
 Putting the files back empties each listed path first, so nothing the new

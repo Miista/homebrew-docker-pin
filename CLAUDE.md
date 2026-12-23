@@ -218,7 +218,11 @@ v4's components in one process: `duva serve`. Released as one image,
   stopped (a root helper from duva's own image, `VolumesFrom` the old
   container, `tar` of the listed paths into `/snapshots`), then verified
   after the recreate: healthy within `start_period + interval × retries +
-  1m`, then for `duva.verify.window` (default 5m), with no stop or restart.
+  1m`, then for the window, with no stop or restart: `duva.verify.window`,
+  or by default the healthcheck's own `interval × retries` (Docker's 30s
+  and 3 where it leaves them out, so 90s), how long Docker takes to call a
+  failing container unhealthy; watching longer proves nothing more.
+  Held by `TestV5TheDefaultWindowIsTheHealthchecksIntervalTimesRetries`.
   The pin is committed only after that. On failure it is rolled back
   (replacement removed, the old configuration created on the old image,
   the files put back before it starts, old pin written back, nothing
