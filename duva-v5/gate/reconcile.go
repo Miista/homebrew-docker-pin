@@ -115,6 +115,10 @@ type reconciler struct {
 	// last is when the last tick started.
 	lastMu sync.Mutex
 	last   time.Time
+	// orphans are the entries this process found released and never applied
+	// by the one before it, not yet handed back; nil until the first release
+	// looks. See resume.
+	orphans map[int64]bool
 }
 
 // next is when the next tick is due.
@@ -241,6 +245,8 @@ func (r *reconciler) release() (string, bool) {
 		now = r.now()
 	}
 	released, presented, failed := 0, 0, 0
+	resumed, notStarted := r.resume()
+	failed += notStarted
 	for _, due := range r.queue.Due(now) {
 		// The delay says when; the policy says what. A release its policy
 		// does not cover comes to a person now, and is announced now: this
@@ -285,10 +291,72 @@ func (r *reconciler) release() (string, bool) {
 		r.log.Info().Msgf("%s: delay is over, applying %s -> %s", e.Service, e.From, e.To)
 	}
 	summary := fmt.Sprintf("%d applied, %d now waiting for you", released, presented)
+	if resumed > 0 {
+		summary += fmt.Sprintf(", %d resumed from before the restart", resumed)
+	}
 	if failed > 0 {
 		summary += fmt.Sprintf(", %d could not start", failed)
 	}
 	return summary, failed > 0
+}
+
+// resume hands back to the applier what the process before this one released
+// and never applied: see Pending.Orphans.
+//
+// The set is taken once, on the first release after the restart -- after the
+// first sync and reconcile, so duva's own entry, which the self-update's commit
+// satisfied, is already dropped. Only then: later in the life of this process
+// an entry in that state is one this process is still seeing through, such as
+// a deferral waiting for its retry. An orphan whose service is not applicable
+// yet stays in the set and is tried again next tick, as a due entry would be.
+func (r *reconciler) resume() (resumed, failed int) {
+	if r.applier == nil {
+		return 0, 0
+	}
+	if r.orphans == nil {
+		r.orphans = map[int64]bool{}
+		for _, e := range r.queue.Orphans() {
+			r.orphans[e.ID] = true
+		}
+	}
+	if len(r.orphans) == 0 {
+		return 0, 0
+	}
+	busy := map[string]bool{}
+	if ar, ok := r.applier.(q.ApplyingReporter); ok {
+		for _, s := range ar.Applying() {
+			busy[s] = true
+		}
+	}
+	still := map[int64]bool{}
+	for _, e := range r.queue.Orphans() {
+		if !r.orphans[e.ID] {
+			continue
+		}
+		delete(r.orphans, e.ID)
+		if busy[e.Service] || !e.Auto.Covers(e) {
+			// Being applied already, or its policy no longer covers it: it
+			// waits for a person, as a release it does not cover would.
+			continue
+		}
+		if r.applicable != nil {
+			if ok, why := r.applicable(e.Service); !ok {
+				r.log.Debug().Msgf("%s: released before the restart, but not resumed: %s", e.Service, why)
+				still[e.ID] = true
+				continue
+			}
+		}
+		if err := r.applier.StartUnattended(e); err != nil {
+			r.log.Warn().Msgf("%s: released before the restart, but could not start applying: %v", e.Service, err)
+			failed++
+			continue
+		}
+		resumed++
+		r.log.Info().Msgf("%s: released before the restart and never applied; applying %s -> %s", e.Service, e.From, e.To)
+	}
+	// What is left in r.orphans has been applied, dropped or approved since.
+	r.orphans = still
+	return resumed, failed
 }
 
 // syncServices brings the services table up to date with the compose file

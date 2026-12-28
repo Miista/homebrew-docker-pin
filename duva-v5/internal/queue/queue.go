@@ -613,6 +613,32 @@ func (q *Pending) Due(now time.Time) []Entry {
 	return out
 }
 
+// Orphans returns the entries the release job handed to the applier that were
+// never seen through: open, their clock already cleared by Release, and with
+// nothing in their history since but a hold.
+//
+// What a process leaves behind when it stops mid-run. Release clears the clock
+// before the apply starts, so an entry released by a process that then stopped
+// -- duva updating itself, a crash, a reboot -- is never due again, and only a
+// person would ever apply it (prowlarr, 2026-12-26). An apply that ended says
+// so in the history (completed, blocked, failed); a deferral says nothing
+// there and is retried by a timer that died with the process, and a hold is
+// retried the same way, so both count as unfinished.
+//
+// Whether the entry's policy still covers it is the caller's question.
+func (q *Pending) Orphans() []Entry {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	found, err := q.query(open + ` AND COALESCE(e.release_at, '') = ''
+		AND (SELECT x.kind FROM queue_events x WHERE x.entry_id = e.id
+			ORDER BY x.id DESC LIMIT 1) IN ('released', 'held')`)
+	if err != nil {
+		q.fail(err)
+		return nil
+	}
+	return found
+}
+
 // Release ends an entry's soak, returning it as it now stands.
 //
 // The clock is cleared before the apply starts: from here the entry is an

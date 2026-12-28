@@ -266,6 +266,21 @@ func (q *Pending) Held(e Entry, reason string, now time.Time) (first bool) {
 	return first
 }
 
+// Failed records that an apply of the entry ended without applying it. The
+// entry stays waiting, for a person: the record is what tells Orphans that
+// this apply was seen to its end, so a restart does not try it again.
+func (q *Pending) Failed(e Entry, reason string, now time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.fail(q.st.Tx(func(tx *sql.Tx) error {
+		serviceID, err := serviceOf(tx, e.ID)
+		if err != nil {
+			return err
+		}
+		return event(tx, e.ID, serviceID, now, "failed", reason)
+	}))
+}
+
 // SetNote records what an attempt to apply the entry said when it was put off,
 // for its row to show; "" clears it. Not an event: a deferral retried every
 // half hour would fill the history with the same sentence.

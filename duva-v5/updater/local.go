@@ -32,6 +32,12 @@ func (l local) Applicable(_ context.Context, service string) update.Applicable {
 	return l.s.Applicable(service)
 }
 
+// IsSelf is whether a service is duva's own container, so the queue can apply
+// that update after every other: see the gate's applier.lock.
+func (l local) IsSelf(service string) bool {
+	return l.s.IsSelf != nil && l.s.IsSelf(service)
+}
+
 // Watch follows a stream to its terminal line.
 //
 // A self-update is the exception that is not in this process: Start answers

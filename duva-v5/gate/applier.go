@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,7 +69,24 @@ type applier struct {
 	// retryAfter and retryMax bound the backoff between offers of a deferred
 	// apply. Zero means the defaults below.
 	retryAfter, retryMax time.Duration
+
+	// isSelf reports whether a service is duva's own container. Nil means
+	// none is. See lock.
+	isSelf func(service string) bool
+	// selfWait is how long duva's own update waits between looks for other
+	// applies to finish. Zero means defaultSelfWait.
+	selfWait time.Duration
 }
+
+// selfKnower is an updater that can tell duva's own container from the rest.
+// Optional: one that cannot is treated as never naming it.
+type selfKnower interface {
+	IsSelf(service string) bool
+}
+
+// defaultSelfWait is how often duva's own update looks again for other
+// applies to finish before it goes.
+const defaultSelfWait = 2 * time.Second
 
 // A deferral waits defaultRetryAfter, then twice that, and so on up to
 // defaultRetryMax: a dirty repository that clears in a minute is retried
@@ -88,13 +106,17 @@ type live struct {
 }
 
 func newApplier(c update.Updater, timeout time.Duration, log zerolog.Logger, q *queue.Pending) *applier {
-	return &applier{
+	a := &applier{
 		client:  c,
 		timeout: timeout,
 		log:     log,
 		queue:   q,
 		running: map[string]*live{},
 	}
+	if k, ok := c.(selfKnower); ok {
+		a.isSelf = k.IsSelf
+	}
+	return a
 }
 
 // Start begins applying an entry, returning once the updater has accepted it.
@@ -138,7 +160,7 @@ func (a *applier) apply(e queue.Entry, l *live, unattended bool, attempt int) {
 	}()
 
 	// One at a time, across every service on this host.
-	a.mu.Lock()
+	a.lock(e.Service)
 	defer a.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), a.timeout)
@@ -233,6 +255,53 @@ func (a *applier) apply(e queue.Entry, l *live, unattended bool, attempt int) {
 	}
 }
 
+// lock takes the apply lock for a service.
+//
+// duva's own update takes it last: it waits until nothing else is being
+// applied. Updating duva replaces the process, and every apply still waiting
+// for the lock dies with it. Go's mutex promises no order, so on 2026-12-26
+// duva's update and prowlarr's, released in the same run, raced for it; duva
+// won, and prowlarr's apply never ran. An apply that starts after duva's has
+// the lock still dies with the process, and Orphans finds it after the
+// restart.
+func (a *applier) lock(service string) {
+	if a.isSelf == nil || !a.isSelf(service) {
+		a.mu.Lock()
+		return
+	}
+	said := false
+	for {
+		a.mu.Lock()
+		others := a.othersRunning(service)
+		if len(others) == 0 {
+			return
+		}
+		a.mu.Unlock()
+		if !said {
+			a.log.Info().Msgf("%s: waiting for %s to finish first, since updating duva restarts it",
+				service, strings.Join(others, ", "))
+			said = true
+		}
+		wait := a.selfWait
+		if wait == 0 {
+			wait = defaultSelfWait
+		}
+		time.Sleep(wait)
+	}
+}
+
+// othersRunning lists the services other than this one with an apply started
+// and not yet finished, waiting for the lock or holding it.
+func (a *applier) othersRunning(service string) []string {
+	var out []string
+	for _, s := range a.Applying() {
+		if s != service {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // retryDelay is how long the attempt-th deferral waits: the base, doubled for
 // each earlier one, capped at the ceiling.
 func (a *applier) retryDelay(attempt int) time.Duration {
@@ -299,8 +368,11 @@ func (a *applier) blockRolledBack(e queue.Entry, reason string) {
 	a.queue.MarkBlocked(e, reason, now)
 }
 
-// failed tells whoever is listening that an apply did not finish.
+// failed records that an apply did not finish, and tells whoever is listening.
 func (a *applier) failed(e queue.Entry, reason string) {
+	if a.queue != nil {
+		a.queue.Failed(e, reason, time.Now())
+	}
 	if a.onFailure != nil {
 		a.onFailure(e, reason)
 	}
