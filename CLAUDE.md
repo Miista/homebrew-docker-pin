@@ -128,6 +128,19 @@ v4's components in one process: `duva serve`. Released as one image,
   the fallback.
 - **Self-update needs nothing new:** the replacement's first reconcile drops
   the entry the helper's commit already satisfied.
+- **duva's own update is applied last, and a restart resumes what it cut
+  short.** Updating duva replaces the process, killing every apply waiting
+  for the lock; Go's mutex promises no order, so on 2026-12-26 duva's update
+  won the race against prowlarr's, released in the same run, and prowlarr's
+  was never applied. The applier's `lock` makes duva's own update wait until
+  nothing else is applying (the updater's `IsSelf`). `Release` clears an
+  entry's clock before the apply starts, so an entry released by a process
+  that then stopped was never due again; `Pending.Orphans` finds them (open,
+  no clock, last event `released` or `held`), and the first release job
+  after a restart hands them back, after the first sync and reconcile. A
+  failed apply records a `failed` event so it is not taken for one. Held by
+  `TestDuvasOwnUpdateIsAppliedLast` and
+  `TestTheFirstReleaseAfterARestartResumesAnOrphan`.
 - **State is one SQLite database**, `/data/duva.db` (`internal/store`,
   `modernc.org/sqlite`, numbered embedded migrations; never edit a released
   one). The queue is a row per release with a status and a history
